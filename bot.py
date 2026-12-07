@@ -100,10 +100,10 @@ for _noisy in ("httpx", "httpcore", "telegram", "telethon", "pytgcalls", "ntgcal
 # নিচের চারটি লাইনের quotation mark (" ") এর ভেতরে নিজের তথ্য Paste করুন।
 # ════════════════════════════════════════════════════
 
-BOT_TOKEN = "PASTE_YOUR_BOT_TOKEN"
+BOT_TOKEN = "9095766235:AAFNsNLWwf1mG9vMLk_cXUpWNUqqbgEfBNQ"
 OWNER_ID  = "8746661403"
-API_ID    = "PASTE_YOUR_API_ID"
-API_HASH  = "PASTE_YOUR_API_HASH"
+API_ID    = "36143175"
+API_HASH  = "7e1aa04bf6d659a0de1c82e2f4cb8a00"
 
 # Configuration validation — ভুল/ফাঁকা তথ্য থাকলে শুরুতেই স্পষ্ট Error দেখাবে।
 _REQUIRED_VALUES = {
