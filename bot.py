@@ -11,7 +11,7 @@ import logging
 import random
 import time
 import traceback
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 from urllib.parse import urlparse
 from aiohttp import web
 
@@ -100,10 +100,64 @@ for _noisy in ("httpx", "httpcore", "telegram", "telethon", "pytgcalls", "ntgcal
 # নিচের চারটি লাইনের quotation mark (" ") এর ভেতরে নিজের তথ্য Paste করুন।
 # ════════════════════════════════════════════════════
 
-BOT_TOKEN = "9095766235:AAFNsNLWwf1mG9vMLk_cXUpWNUqqbgEfBNQ"
+BOT_TOKEN = "PASTE_YOUR_BOT_TOKEN"
 OWNER_ID  = "8746661403"
-API_ID    = "36143175"
-API_HASH  = "7e1aa04bf6d659a0de1c82e2f4cb8a00"
+API_ID    = "PASTE_YOUR_API_ID"
+API_HASH  = "PASTE_YOUR_API_HASH"
+
+# ── bcbot_config.json (VPS / local only — কখনো GitHub-এ যায় না) ─────────────
+# bot.py-র পাশে bcbot_config.json থাকলে তার BOT_TOKEN / API_ID / API_HASH /
+# OWNER_ID-ই ব্যবহার হবে — একবার বানালেই হয়, আপডেটে মুছে না, আবার বসাতে হয় না।
+# ফাইল না থাকলে উপরের মানই চলবে। Home-এ ~/.bcbot_config.json থাকলেও চলবে —
+# ওটা reinstall-এও বাঁচে (rm -rf ~/bcbot ওই ফাইলে হাত দেয় না)।
+_CONFIG_PATHS = [
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "bcbot_config.json"),
+    os.path.join(os.path.expanduser("~"), ".bcbot_config.json"),
+]
+_CONFIG_FOUND = None
+for _cfg_path in _CONFIG_PATHS:
+    try:
+        with open(_cfg_path, "r", encoding="utf-8") as _cf:
+            _cfg_data = json.load(_cf)
+    except FileNotFoundError:
+        continue
+    except Exception as _e:
+        logging.warning(f"[CONFIG] {_cfg_path} পড়া যায়নি: {_e} — উপরের মান ব্যবহার হচ্ছে")
+        continue
+    if not isinstance(_cfg_data, dict):
+        logging.warning(f"[CONFIG] {_cfg_path} JSON object নয় — উপরের মান ব্যবহার হচ্ছে")
+        break
+    for _k in ("BOT_TOKEN", "API_ID", "API_HASH", "OWNER_ID"):
+        _v = _cfg_data.get(_k)
+        if isinstance(_v, str) and _v.strip():
+            globals()[_k] = _v.strip()
+        elif isinstance(_v, int) and not isinstance(_v, bool):
+            globals()[_k] = str(_v)
+    _CONFIG_FOUND = _cfg_path
+    logging.info(f"[CONFIG] Credentials loaded from {_cfg_path}")
+    break
+if _CONFIG_FOUND is None:
+    # MIGRATION (একবারই): config ফাইল না থাকলে আর উপরের মান আসল হলে
+    # (placeholder নয়) সেগুলো দিয়ে bcbot_config.json বানিয়ে দেয় — এরপর
+    # থেকে আপডেটে আর টোকেন বসাতে হয় না। Placeholder থাকলে কিছু করে না।
+    try:
+        _real = all(
+            isinstance(v, str) and v.strip()
+            and not v.strip().startswith("PASTE_YOUR_")
+            for v in (BOT_TOKEN, API_ID, API_HASH)
+        )
+        if _real:
+            _mig_path = _CONFIG_PATHS[0]
+            with open(_mig_path, "w", encoding="utf-8") as _mf:
+                json.dump({
+                    "BOT_TOKEN": BOT_TOKEN.strip(),
+                    "API_ID": API_ID.strip(),
+                    "API_HASH": API_HASH.strip(),
+                    "OWNER_ID": OWNER_ID.strip(),
+                }, _mf, indent=2)
+            logging.info(f"[CONFIG] Migrated credentials to {_mig_path} (one-time)")
+    except Exception as _e:
+        logging.warning(f"[CONFIG] Migration লেখা যায়নি: {_e}")
 
 # Configuration validation — ভুল/ফাঁকা তথ্য থাকলে শুরুতেই স্পষ্ট Error দেখাবে।
 _REQUIRED_VALUES = {
@@ -466,6 +520,7 @@ _bot_app_ref = None
 _last_error_alert_at = 0.0
 _last_mute_at: dict = {}
 campaign_tasks = {}  # campaign_id -> asyncio.Task (auto-post loop চলছে)
+_NOTIFY_BOT = None  # main() সেট করে — primary owner notification পাঠাতে ব্যবহার হয়।
 
 
 # ─── KEYBOARDS & UI HELPERS ────────────────────────────────────────────────────
@@ -2024,8 +2079,11 @@ async def _conn_state(engine: PyTgCalls, chat_id: int):
 
 
 # ─── SHARED MULTI-SELECT ACCOUNT PICKER (GROUP JOIN / AUTO POST) ─────────────
-def _build_account_picker(accs: dict, selected, page: int, prefix: str, title: str):
-    """Paginated multi-select picker — টিক দিয়ে অ্যাকাউন্ট বাছাই।"""
+def _build_account_picker(accs: dict, selected, page: int, prefix: str, title: str,
+                          show_all: bool = False):
+    """Paginated multi-select picker — টিক দিয়ে অ্যাকাউন্ট বাছাই।
+    show_all=True হলে নিচে সব অ্যাকাউন্টের পুরো লিস্ট (ID সহ) দেখায় —
+    Select All চাপলে সব ID চোখে দেখা যায়, শুধু সংখ্যা নয়।"""
     items = list(accs.items())
     total = len(items)
     per = ACCOUNTS_PER_PAGE
@@ -2040,6 +2098,23 @@ def _build_account_picker(accs: dict, selected, page: int, prefix: str, title: s
         f"Selected: <b>{len(selected)}/{total}</b>",
         "",
     ]
+    if show_all:
+        # সব ID এক নজরে — টিক সহ পুরো লিস্ট (মেসেজ সাইজের মধ্যে কেটে)।
+        lines.append(f"✅ ALL ACCOUNTS — {total} total, {len(selected)} selected:")
+        budget = 3000
+        used = 0
+        shown = 0
+        for ph, info in items:
+            mark = "✅" if ph in selected else "⬜"
+            label = str(info.get("name") or ph)[:18]
+            row = f"{mark} {label} — {ph}"
+            if used + len(row) + 1 > budget:
+                lines.append(f"... +{total - shown} more")
+                break
+            lines.append(row)
+            used += len(row) + 1
+            shown += 1
+        lines.append("")
     buttons = []
     for ph, info in slice_items:
         mark = "✅" if ph in selected else "⬜"
@@ -2082,6 +2157,8 @@ async def _picker_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE, prefix: str
     accs = load_accounts()
     sel = set(ctx.user_data.get(sel_key, []))
     page = ctx.user_data.get(page_key, 1)
+    showall_key = f"{page_key}_showall"
+    show_all = bool(ctx.user_data.get(showall_key))
 
     if data.startswith(f"{prefix}_tog:"):
         ph = data.split(":", 1)[1]
@@ -2096,6 +2173,8 @@ async def _picker_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE, prefix: str
             page = 1
     elif data == f"{prefix}_all":
         sel = set(accs.keys())
+        # Select All চাপলে পুরো লিস্ট দেখাবে — সব ID টিক সহ চোখে দেখা যাবে।
+        show_all = True
     elif data.startswith(f"{prefix}_first:"):
         try:
             n = int(data.split(":", 1)[1])
@@ -2115,7 +2194,8 @@ async def _picker_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE, prefix: str
 
     ctx.user_data[sel_key] = sorted(sel)
     ctx.user_data[page_key] = page
-    text, markup = _build_account_picker(accs, sel, page, prefix, title)
+    ctx.user_data[showall_key] = show_all
+    text, markup = _build_account_picker(accs, sel, page, prefix, title, show_all=show_all)
     try:
         await q.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
     except Exception:
@@ -2199,7 +2279,7 @@ async def gj_pick_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if result == "deny":
         return GJ_PICK
     if result == "cancel":
-        for key in ("gj_link", "gj_sel", "gj_page"):
+        for key in ("gj_link", "gj_sel", "gj_page", "gj_page_showall"):
             ctx.user_data.pop(key, None)
         try:
             await update.callback_query.edit_message_text("❌ Group join cancelled.")
@@ -2214,7 +2294,7 @@ async def gj_pick_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if result == "done":
         link = ctx.user_data.get("gj_link")
         phones = list(ctx.user_data.get("gj_sel", []))
-        for key in ("gj_link", "gj_sel", "gj_page"):
+        for key in ("gj_link", "gj_sel", "gj_page", "gj_page_showall"):
             ctx.user_data.pop(key, None)
         if not link or not phones:
             await update.callback_query.edit_message_text("⚠️ Link/accounts expired. Tap ⬩➤ Group Join again.")
@@ -2433,7 +2513,7 @@ async def ap_pick_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if result == "deny":
         return AP_PICK
     if result == "cancel":
-        for key in ("ap_msg", "ap_sel", "ap_page", "ap_groups", "ap_draft"):
+        for key in ("ap_msg", "ap_sel", "ap_page", "ap_page_showall", "ap_groups", "ap_draft"):
             ctx.user_data.pop(key, None)
         try:
             await update.callback_query.edit_message_text("❌ Campaign cancelled.")
@@ -2558,7 +2638,7 @@ async def ap_interval_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     data = q.data
 
     if data == "ap_cancel_new":
-        for key in ("ap_msg", "ap_sel", "ap_page", "ap_groups", "ap_draft"):
+        for key in ("ap_msg", "ap_sel", "ap_page", "ap_page_showall", "ap_groups", "ap_draft"):
             ctx.user_data.pop(key, None)
         await q.edit_message_text("❌ Campaign cancelled.")
         await ctx.bot.send_message(
@@ -2625,10 +2705,13 @@ async def ap_interval_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if data == "ap_start_new":
         camp = await _start_campaign_from_draft(q.message.chat_id, draft, ctx)
-        for key in ("ap_msg", "ap_sel", "ap_page", "ap_groups", "ap_draft"):
+        for key in ("ap_msg", "ap_sel", "ap_page", "ap_page_showall", "ap_groups", "ap_draft"):
             ctx.user_data.pop(key, None)
+        now = time.time()
         firsts = "\n".join(
-            f"  • {_h(g['link'][:32])} — first in ~{max(1, int(g['next_run'] - time.time()))}s, then every {g['interval']} min"
+            f"  • {_h(g['link'][:32])} — "
+            f"{'✅ posted' if g.get('last_post') else '❌ first post failed'}, "
+            f"next in ~{max(1, int((g['next_run'] - now) / 60))} min"
             for g in camp["groups"]
         )
         await q.edit_message_text(
@@ -2636,8 +2719,10 @@ async def ap_interval_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"  🆔  ID       »  <code>{camp['id']}</code>\n"
             f"  👥  Accounts »  {len(camp['accounts'])}\n"
-            f"  📣  Groups   »  {len(camp['groups'])}\n\n"
-            f"{firsts}",
+            f"  📣  Groups   »  {len(camp['groups'])}\n"
+            f"  🔗  Joined   »  {camp.get('join_ok', 0)} ok, {camp.get('join_fail', 0)} failed\n\n"
+            f"{firsts}\n\n"
+            f"First post sent right after joining — repeats every interval.",
             parse_mode="HTML"
         )
         await ctx.bot.send_message(
@@ -2733,11 +2818,13 @@ async def _send_autopost(client: TelegramClient, entity, msg: dict):
         raise RuntimeError("Nothing to post (empty message)")
 
 
-async def _post_to_group(camp: dict, g: dict) -> bool:
+async def _post_to_group(camp: dict, g: dict, notify: bool = True) -> bool:
     """একটা গ্রুপে একবার পোস্ট — round-robin অ্যাকাউন্ট।
+    শুধু ওই গ্রুপে জয়েন করা অ্যাকাউন্ট দিয়েই পোস্ট হয় (join-first-এ
+    বাঁচানো joined লিস্ট); joined লিস্ট না থাকলে সব অ্যাকাউন্ট।
     FloodWait হলে শুধু এই গ্রুপের পরের পোস্ট পিছিয়ে যায়, বাকিগুলো চলে।"""
     now = time.time()
-    accounts = camp.get("accounts", [])
+    accounts = g.get("joined") or camp.get("accounts", [])
     interval_s = max(5, int(g.get("interval", 10))) * 60
     if not accounts:
         g["next_run"] = now + 3600
@@ -2760,6 +2847,11 @@ async def _post_to_group(camp: dict, g: dict) -> bool:
         camp["total_posts"] = camp.get("total_posts", 0) + 1
         g["next_run"] = now + interval_s
         logging.info(f"[AUTOPOST] {camp['id']} → {g['link']} via {phone}")
+        if notify:
+            # প্রতি পোস্টের পর শুধু primary owner-কে একটা ছোট DM (গ্রুপ + সময়)।
+            title = getattr(entity, "title", None) or g["link"]
+            _dhaka_now = datetime.now(timezone(timedelta(hours=6))).strftime("%H:%M")
+            await _notify_primary_owner(f"⬩➤ POSTED — {title} • {_dhaka_now}")
         return True
     except FloodWaitError as e:
         g["next_run"] = now + max(1, int(e.seconds))
@@ -2798,6 +2890,136 @@ async def _campaign_loop(cid: str):
         raise
 
 
+def _primary_owner_id():
+    """প্রথম/primary owner — owners.json-এর প্রথম entry (7930734250)।
+    শুধু এই একজনই campaign notification পায় — অন্য owner-রা কিছু পায় না।"""
+    try:
+        ids = load_owners()
+        if ids:
+            return int(ids[0])
+    except Exception:
+        pass
+    try:
+        return int(owners[0])
+    except Exception:
+        return None
+
+
+async def _notify_primary_owner(text: str, bot=None):
+    """শুধু PRIMARY owner-কে একটা ছোট DM — অন্য owner-রা কিছু পায় না।
+    পাঠাতে না পারলে (owner বট start করেনি) শুধু log — campaign থামে না।"""
+    target = bot if bot is not None else _NOTIFY_BOT
+    if target is None:
+        return
+    oid = _primary_owner_id()
+    if not oid:
+        return
+    try:
+        await target.send_message(oid, text)
+    except Exception as e:
+        logging.warning(f"[NOTIFY] Could not DM primary owner {oid}: {e}")
+
+
+async def _campaign_join_all(chat_id: int, camp: dict, ctx: ContextTypes.DEFAULT_TYPE):
+    """JOIN FIRST: প্রতিটা গ্রুপে সব সিলেক্টেড অ্যাকাউন্ট জয়েন করে।
+    আগে থেকে গ্রুপে থাকলে _resolve_and_join এমনিতেই ছেড়ে দেয় (graceful skip)।
+    প্রতি গ্রুপের joined লিস্ট camp-এ বাঁচে — পোস্ট শুধু ওই অ্যাকাউন্ট দিয়েই হয়।
+    Returns (joined_ok, join_failed) — মোট জয়েন চেষ্টার হিসাব।"""
+    phones = list(camp.get("accounts", []))
+    groups = camp.get("groups", [])
+    total = len(phones) * len(groups)
+    ok = 0
+    fail = 0
+    done = 0
+    status = None
+    if total > 0:
+        try:
+            status = await ctx.bot.send_message(
+                chat_id,
+                f"👥 JOINING GROUPS FIRST...\n[{_progress_bar(0, total)}] 0/{total}\n"
+                f"✅ 0  |  ❌ 0"
+            )
+        except Exception:
+            status = None
+    first = True
+    for g in groups:
+        joined = []
+        for phone in phones:
+            if not first:
+                await asyncio.sleep(random.uniform(2.0, 5.0))
+            first = False
+            info = load_accounts().get(phone)
+            if not info:
+                fail += 1
+                done += 1
+                continue
+            try:
+                client = await get_client(phone, info)
+                entity = await _resolve_and_join(client, g["link"])
+                if entity is None:
+                    raise RuntimeError("Could not resolve/join link")
+                joined.append(phone)
+                ok += 1
+                logging.info(f"[AUTOPOST] [{phone}] ✅ Joined {g['link']} (campaign {camp['id']})")
+            except FloodWaitError as e:
+                fail += 1
+                logging.warning(f"[AUTOPOST] [{phone}] Join FloodWait {e.seconds}s for {g['link']}")
+            except Exception as e:
+                fail += 1
+                logging.warning(f"[AUTOPOST] [{phone}] Join failed {g['link']}: {e}")
+            finally:
+                done += 1
+                if status is not None:
+                    try:
+                        await status.edit_text(
+                            f"👥 JOINING GROUPS FIRST...\n"
+                            f"[{_progress_bar(done, total)}] {done}/{total}\n"
+                            f"✅ {ok}  |  ❌ {fail}"
+                        )
+                    except Exception:
+                        pass
+        g["joined"] = joined
+    if status is not None:
+        try:
+            await status.edit_text(
+                f"👥 JOIN DONE — {ok} joined, {fail} failed.\n"
+                f"First post going out now..."
+            )
+        except Exception:
+            pass
+    # JOIN DONE — শুধু primary owner-কে একটা DM (অন্য owner-রা কিছু পায় না)।
+    await _notify_primary_owner(
+        f"⬩➤ JOIN DONE — {ok} joined, {fail} failed.\n"
+        f"Campaign {camp['id']} starting posts now.",
+        bot=ctx.bot,
+    )
+    camp["join_ok"] = ok
+    camp["join_fail"] = fail
+    return ok, fail
+
+
+async def _campaign_begin(chat_id: int, camp: dict, ctx: ContextTypes.DEFAULT_TYPE):
+    """Campaign শুরু: (1) সব অ্যাকাউন্ট সব গ্রুপে JOIN, (2) তারপরই
+    প্রথম পোস্ট — ধাপে ধাপে, এক গ্রুপের পর আরেক গ্রুপ, একসাথে সবাই নয়,
+    (3) loop চালু — এরপর প্রতি interval-এ repeat।
+    Returns (join_ok, join_fail)."""
+    _stop_campaign_task(camp["id"])
+    join_ok, join_fail = await _campaign_join_all(chat_id, camp, ctx)
+    camps = load_campaigns()
+    camps[camp["id"]] = camp
+    save_campaigns(camps)
+    # FIRST POST IMMEDIATE — গ্রুপ ধরে ধাপে ধাপে, একসাথে সবাই নয়।
+    for i, g in enumerate(camp.get("groups", [])):
+        if i > 0:
+            await asyncio.sleep(random.uniform(2.0, 5.0))
+        await _post_to_group(camp, g)
+    camps = load_campaigns()
+    camps[camp["id"]] = camp
+    save_campaigns(camps)
+    campaign_tasks[camp["id"]] = asyncio.create_task(_campaign_loop(camp["id"]))
+    return join_ok, join_fail
+
+
 async def _start_campaign_from_draft(chat_id: int, draft: dict, ctx: ContextTypes.DEFAULT_TYPE):
     cid = f"ap{int(time.time())}{random.randint(10, 99)}"
     now = time.time()
@@ -2806,10 +3028,12 @@ async def _start_campaign_from_draft(chat_id: int, draft: dict, ctx: ContextType
         groups.append({
             "link": g["link"],
             "interval": max(5, int(g.get("interval", 10))),
-            # প্রথম পোস্টগুলো stagger করে — একসাথে সব গ্রুপে নয়।
-            "next_run": now + random.uniform(5, 25) + i * 10.0,
+            # প্রথম পোস্ট _campaign_begin-এ সাথে সাথে যায়; না পারলে
+            # loop start+interval-এ আবার চেষ্টা করে।
+            "next_run": now + max(5, int(g.get("interval", 10))) * 60,
             "last_post": None,
             "posts": 0,
+            "joined": [],
         })
     camp = {
         "id": cid,
@@ -2821,11 +3045,14 @@ async def _start_campaign_from_draft(chat_id: int, draft: dict, ctx: ContextType
         "created_at": int(now),
         "total_posts": 0,
         "rr_idx": 0,
+        "join_ok": 0,
+        "join_fail": 0,
     }
     camps = load_campaigns()
     camps[cid] = camp
     save_campaigns(camps)
-    campaign_tasks[cid] = asyncio.create_task(_campaign_loop(cid))
+    # JOIN FIRST → প্রথম পোস্ট সাথে সাথে → তারপর loop-এ interval repeat।
+    await _campaign_begin(chat_id, camp, ctx)
     return camp
 
 
@@ -2961,17 +3188,15 @@ async def ap_start_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not camp:
         await q.answer("⚠️ Campaign not found.", show_alert=True)
         return
-    now = time.time()
-    for i, g in enumerate(camp.get("groups", [])):
-        g["next_run"] = now + random.uniform(5, 25) + i * 10.0
     camp["active"] = True
     save_campaigns(camps)
-    _stop_campaign_task(cid)
-    campaign_tasks[cid] = asyncio.create_task(_campaign_loop(cid))
+    # Restart মানেও নতুন শুরু — JOIN FIRST, তারপর সাথে সাথে প্রথম পোস্ট।
+    join_ok, join_fail = await _campaign_begin(q.message.chat_id, camp, ctx)
     text, markup = _campaigns_list_text()
     try:
         await q.edit_message_text(
-            f"▶ Campaign <code>{cid}</code> started again.\n\n" + text,
+            f"▶ Campaign <code>{cid}</code> started again.\n"
+            f"👥 Joined: {join_ok} ok, {join_fail} failed.\n\n" + text,
             parse_mode="HTML", reply_markup=markup
         )
     except Exception:
@@ -2993,7 +3218,8 @@ async def ap_now_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ok = 0
     fail = 0
     for g in camp.get("groups", []):
-        if await _post_to_group(camp, g):
+        # Post Now-এর নিজের summary মেসেজই আছে — আলাদা DM নয়।
+        if await _post_to_group(camp, g, notify=False):
             ok += 1
         else:
             fail += 1
@@ -4103,8 +4329,8 @@ async def cmd_admins(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def cmd_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await _cleanup_pending(ctx)
     for key in ("live_link", "join_count", "proxy_target",
-                "gj_link", "gj_sel", "gj_page",
-                "ap_msg", "ap_sel", "ap_page", "ap_groups",
+                "gj_link", "gj_sel", "gj_page", "gj_page_showall",
+                "ap_msg", "ap_sel", "ap_page", "ap_page_showall", "ap_groups",
                 "ap_interval_idx", "ap_draft", "otp_phone"):
         ctx.user_data.pop(key, None)
     if update.message:
@@ -4160,11 +4386,12 @@ async def start_health_server():
 
 # ─── MAIN ──────────────────────────────────────────────────────────────────────
 async def main():
-    global _bot_app_ref
+    global _bot_app_ref, _NOTIFY_BOT
     health_runner = await start_health_server()
 
     app = Application.builder().token(BOT_TOKEN).build()
     _bot_app_ref = app
+    _NOTIFY_BOT = app.bot
 
     conv_callbacks = [
         CallbackQueryHandler(accounts_page_cb, pattern=r"^acc_page:\d+$"),

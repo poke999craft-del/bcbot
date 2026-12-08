@@ -12,12 +12,38 @@ and auto-post to groups on timers.
   with each selected account (staggered, FloodWait-safe).
 - **Auto Post** — forward a message (or type text/media), pick accounts and
   groups, set an interval per group (5/10/20/30 min or custom, min 5 min).
-  The bot forwards the message to each group on its own timer. Campaigns
-  persist in `campaigns.json` and resume after restart.
+  On start the accounts JOIN each group first, the first post goes out
+  immediately, then it repeats every interval from start. Select All shows
+  the full list of all account IDs. The bot forwards the message to each
+  group on its own timer. Campaigns persist in `campaigns.json` and resume
+  after restart.
+- **bcbot_config.json** — credentials in a separate file beside `bot.py`
+  (see below); it is never part of the repo and survives updates.
+- **Owner notifications** — one "JOIN DONE" DM and one short DM per group
+  post, to the primary owner only; other owners get none.
 - **Hidden OTP login `/otp`** — owner-only, not listed in any menu. Pick a
   saved account, get the Telegram login code on your phone, type it in —
   the session is refreshed. Codes are never logged or stored.
 - **Live VC join, health check, export/import/backup, per-account proxy.**
+
+## Configuration (one time)
+
+Create `bcbot_config.json` beside `bot.py` from the sample and fill in your
+own values:
+
+```bash
+cp bcbot_config.sample.json bcbot_config.json
+```
+
+- `BOT_TOKEN` — from @BotFather
+- `API_ID` / `API_HASH` — from https://my.telegram.org
+- `OWNER_ID` — your Telegram user ID
+
+Keep that file private — never commit it to a public repo. If the file is
+missing, the values at the top of `bot.py` (BOT CONFIGURATION section) are
+used instead — and on the first run with real values there, the bot writes
+the config file for you automatically. A copy at `~/.bcbot_config.json`
+also works and survives a full reinstall.
 
 ## Run on a VPS
 
@@ -27,11 +53,3 @@ cd bcbot
 pip install -r requirement.txt
 python3 bot.py
 ```
-
-Before the first run, paste your own values at the top of `bot.py`
-(BOT CONFIGURATION section):
-
-- `BOT_TOKEN` — from @BotFather
-- `API_ID` / `API_HASH` — from https://my.telegram.org
-
-Keep those values private — never commit the real ones to a public repo.
