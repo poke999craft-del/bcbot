@@ -206,6 +206,7 @@ ACCOUNTS_FILE = os.path.join(DATA_DIR, "accounts.json")
 ADMIN_FILE    = os.path.join(DATA_DIR, "admins.json")
 OWNERS_FILE   = os.path.join(DATA_DIR, "owners.json")
 CAMPAIGNS_FILE = os.path.join(DATA_DIR, "campaigns.json")
+STAGING_FILE   = os.path.join(DATA_DIR, "staging.json")
 AUTOPOST_MEDIA_DIR = os.path.join(DATA_DIR, "autopost_media")
 
 # ─── OWNERS LIST ─────────────────────────────────────────────────────────────
@@ -634,13 +635,38 @@ def save_owners(ids):
 
 
 def load_campaigns() -> dict:
-    """Auto-post campaigns — campaigns.json থেকে পড়ে (restart-এও বাঁচে)।"""
+    """Auto-post campaigns — campaigns.json থেকে পড়ে (restart-এও বাঁচে)।
+    MIGRATION (2026-12-08): পুরনো campaign-এ interval মিনিটে ছিল —
+    সেকেন্ডে কনভার্ট করে দেয় (x60), যাতে পুরনো timing একই থাকে।
+    interval_unit == "s" থাকলে আর কনভার্ট করে না।"""
     value = _load_json(CAMPAIGNS_FILE, {})
-    return value if isinstance(value, dict) else {}
+    if not isinstance(value, dict):
+        return {}
+    for camp in value.values():
+        if not isinstance(camp, dict):
+            continue
+        if camp.get("interval_unit") == "s":
+            continue
+        for g in camp.get("groups", []) or []:
+            if isinstance(g, dict) and isinstance(g.get("interval"), (int, float)):
+                g["interval"] = int(g["interval"]) * 60
+        camp["interval_unit"] = "s"
+    return value
 
 
 def save_campaigns(data: dict) -> bool:
     return _atomic_json_write(CAMPAIGNS_FILE, data)
+
+
+def load_staging() -> dict:
+    """Staging group — staging.json থেকে পড়ে (restart-এও বাঁচে)।
+    {"link": ..., "chat_id": ..., "title": ...} — না থাকলে {}।"""
+    value = _load_json(STAGING_FILE, {})
+    return value if isinstance(value, dict) else {}
+
+
+def save_staging(data: dict) -> bool:
+    return _atomic_json_write(STAGING_FILE, data)
 
 
 def _phone_group_counts(campaigns: dict = None) -> dict:
@@ -2026,6 +2052,67 @@ async def _resolve_and_join(client: TelegramClient, link: str):
         return None
 
 
+def _parse_group_link(link):
+    """Group link → ("invite", hash) / ("username", name) / (None, None)."""
+    s = (link or "").strip()
+    if not s:
+        return None, None
+    if "t.me/+" in s or "telegram.me/+" in s or "joinchat/" in s:
+        h = (s.split("/+")[-1] if "/+" in s else s.split("joinchat/")[-1]).strip().split("?")[0].strip("/")
+        return ("invite", h) if h else (None, None)
+    name = (s.replace("https://", "").replace("http://", "")
+            .replace("telegram.me/", "").replace("t.me/", "")
+            .replace("@", "").strip().split("/")[0].split("?")[0])
+    return ("username", name) if name else (None, None)
+
+
+def _staging_chat_id(staging=None):
+    """Staging গ্রুপের chat id (int) বা None।"""
+    st = staging if staging is not None else load_staging()
+    cid = st.get("chat_id") if isinstance(st, dict) else None
+    try:
+        return int(cid) if cid else None
+    except (TypeError, ValueError):
+        return None
+
+
+async def _join_accounts_to_link(phones, link, stagger=True):
+    """প্রতিটা phone-এর অ্যাকাউন্টকে `link`-এর গ্রুপে জয়েন করায় (staggered,
+    FloodWait ধরা হয়)। Returns (ok, fail, chat_id) — chat_id প্রথম সফল
+    জয়েন থেকে (না পারলে None)।"""
+    ok = 0
+    fail = 0
+    chat_id = None
+    first = True
+    for phone in phones:
+        if stagger and not first:
+            await asyncio.sleep(random.uniform(2.0, 5.0))
+        first = False
+        info = load_accounts().get(phone)
+        if not info:
+            fail += 1
+            continue
+        try:
+            client = await get_client(phone, info)
+            entity = await _resolve_and_join(client, link)
+            if entity is None:
+                raise RuntimeError("Could not resolve/join link")
+            if chat_id is None:
+                try:
+                    chat_id = int(get_peer_id(entity))
+                except Exception:
+                    chat_id = None
+            ok += 1
+            logging.info(f"[JOIN] [{phone}] ✅ Joined {link}")
+        except FloodWaitError as e:
+            fail += 1
+            logging.warning(f"[JOIN] [{phone}] FloodWait {e.seconds}s for {link}")
+        except Exception as e:
+            fail += 1
+            logging.warning(f"[JOIN] [{phone}] Join failed {link}: {e}")
+    return ok, fail, chat_id
+
+
 def _make_remute_handler(client: TelegramClient, call, me_id: int, phone: str = None):
     async def handler(ev):
         for p in ev.participants:
@@ -2521,8 +2608,36 @@ async def ap_got_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             except (TypeError, ValueError):
                 src_msg_id = None
 
+    # STAGING RELAY: staging গ্রুপ সেট থাকলে বট প্রথমে এই মেসেজটা
+    # staging গ্রুপে forward করে — তারপর userbot-রা ওখান থেকে আসল
+    # forward করে টার্গেট গ্রুপে পোস্ট করে (Premium emoji + header বাঁচে)।
+    # Typed text-ও এভাবে forward হয় (নাহলে তার কোনো forward source নেই)।
+    staged_ok = False
+    _st = load_staging()
+    _sid = _staging_chat_id(_st)
+    if _sid:
+        try:
+            _fwd = await ctx.bot.forward_message(
+                chat_id=_sid,
+                from_chat_id=update.effective_chat.id,
+                message_id=msg.message_id,
+            )
+            src_chat = _sid
+            src_msg_id = int(_fwd.message_id)
+            staged_ok = True
+        except Exception as e:
+            logging.warning(f"[STAGING] Bot forward to staging failed: {e}")
+            try:
+                await update.message.reply_text(
+                    "⚠️ Staging forward failed — add the bot to the staging "
+                    "group, then try again. (This message will post without "
+                    "the staging relay.)"
+                )
+            except Exception:
+                pass
+
     ctx.user_data["ap_msg"] = {
-        "kind": "forward" if origin is not None else "text",
+        "kind": "forward" if (origin is not None or staged_ok) else "text",
         "text": text,
         "src_chat": src_chat,
         "src_msg_id": src_msg_id,
@@ -2587,6 +2702,54 @@ async def ap_pick_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     return AP_PICK
 
 
+def _parse_interval_seconds(raw):
+    """Interval লেখা → সেকেন্ড (int) বা None।
+    "10m" / "10 min" / "1h" / "2 hours" / "100000s" / "100000 sec" /
+    plain number (= মিনিট, আগের মতো)। সর্বনিম্ন 5 মিনিট (300 s) —
+    কম হলে None। কোনো upper cap নেই — 100000+ সেকেন্ডও চলে।"""
+    if raw is None:
+        return None
+    s = str(raw).strip().lower().replace(",", "")
+    if not s:
+        return None
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([a-z]*)", s)
+    if not m:
+        return None
+    try:
+        num = float(m.group(1))
+    except ValueError:
+        return None
+    unit = m.group(2)
+    if unit in ("", "m", "min", "mins", "minute", "minutes"):
+        secs = num * 60
+    elif unit in ("s", "sec", "secs", "second", "seconds"):
+        secs = num
+    elif unit in ("h", "hr", "hrs", "hour", "hours"):
+        secs = num * 3600
+    else:
+        return None
+    secs = int(secs)
+    if secs < 300:
+        return None
+    return secs
+
+
+def _fmt_interval(seconds):
+    """সেকেন্ড → সুন্দর লেখা: '10m', '1h', '1h 30m', '27h 46m', '3d 2h'।"""
+    try:
+        s = int(seconds)
+    except (TypeError, ValueError):
+        return "?"
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        m, sec = divmod(s, 60)
+        return f"{m}m" if sec == 0 else f"{m}m {sec}s"
+    h, rem = divmod(s, 3600)
+    m = rem // 60
+    return f"{h}h" if m == 0 else f"{h}h {m}m"
+
+
 async def ap_got_groups(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update):
         return ConversationHandler.END
@@ -2609,7 +2772,7 @@ async def ap_got_groups(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             "⚠️ No valid group link found. Paste one link per line, or /cancel."
         )
         return AP_WAIT_GROUPS
-    ctx.user_data["ap_groups"] = [{"link": ln, "interval": 10} for ln in valid]
+    ctx.user_data["ap_groups"] = [{"link": ln, "interval": 600} for ln in valid]
     ctx.user_data["ap_draft"] = {
         "msg": ctx.user_data.get("ap_msg", {}),
         "accounts": list(ctx.user_data.get("ap_sel", [])),
@@ -2636,8 +2799,8 @@ def _ap_interval_text(draft: dict):
     ]
     buttons = []
     for i, g in enumerate(draft.get("groups", [])):
-        lines.append(f"  {i + 1}. {_h(g['link'][:40])} — every {g['interval']} min")
-        buttons.append([Btn(f"✏️ Group {i + 1} — {g['interval']} min",
+        lines.append(f"  {i + 1}. {_h(g['link'][:40])} — every {_fmt_interval(g['interval'])}")
+        buttons.append([Btn(f"✏️ Group {i + 1} — {_fmt_interval(g['interval'])}",
                             callback_data=f"ap_gint:{i}", style="primary")])
     buttons.append([
         Btn("⏱ All 5m", callback_data="ap_allint:5", style="primary"),
@@ -2658,7 +2821,7 @@ def _ap_one_interval_text(draft: dict, idx: int):
         f"⬩➤ <b>INTERVAL — GROUP {idx + 1}</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n\n"
         f"{_h(g['link'])}\n\n"
-        f"Current: every <b>{g['interval']} min</b>\n\n"
+        f"Current: every <b>{_fmt_interval(g['interval'])}</b>\n\n"
         f"Pick an interval (minimum 5 min):"
     )
     buttons = [
@@ -2666,7 +2829,7 @@ def _ap_one_interval_text(draft: dict, idx: int):
          Btn("10 min", callback_data=f"ap_setint:{idx}:10", style="success")],
         [Btn("20 min", callback_data=f"ap_setint:{idx}:20", style="success"),
          Btn("30 min", callback_data=f"ap_setint:{idx}:30", style="success")],
-        [Btn("✏️ Custom minutes…", callback_data=f"ap_custint:{idx}", style="primary")],
+        [Btn("✏️ Custom… (10m / 1h / 100000s)", callback_data=f"ap_custint:{idx}", style="primary")],
         [Btn("⬅️ Back", callback_data="ap_back_intervals", style="primary")],
     ]
     return text, InlineKeyboardMarkup(buttons)
@@ -2725,7 +2888,7 @@ async def ap_interval_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         except ValueError:
             await q.answer("⚠️ Invalid interval.", show_alert=True)
             return AP_WAIT_INTERVAL
-        draft["groups"][idx]["interval"] = mins
+        draft["groups"][idx]["interval"] = mins * 60
         text, markup = _ap_interval_text(draft)
         try:
             await q.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
@@ -2742,7 +2905,7 @@ async def ap_interval_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await q.answer("⚠️ Invalid interval.", show_alert=True)
             return AP_WAIT_INTERVAL
         for g in draft["groups"]:
-            g["interval"] = mins
+            g["interval"] = mins * 60
         text, markup = _ap_interval_text(draft)
         try:
             await q.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
@@ -2758,7 +2921,7 @@ async def ap_interval_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         firsts = "\n".join(
             f"  • {_h(g['link'][:32])} — "
             f"{'✅ posted' if g.get('last_post') else '❌ first post failed'}, "
-            f"next in ~{max(1, int((g['next_run'] - now) / 60))} min"
+            f"next in ~{_fmt_interval(max(60, int(g['next_run'] - now)))}"
             for g in camp["groups"]
         )
         await q.edit_message_text(
@@ -2802,7 +2965,9 @@ async def ap_custint_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         f"✏️ <b>CUSTOM INTERVAL — GROUP {idx + 1}</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n\n"
         f"{_h(draft['groups'][idx]['link'])}\n\n"
-        f"Send the minutes as a number (minimum 5):",
+        f"Send an interval — e.g. <code>10m</code>, <code>1h</code>, "
+        f"<code>100000s</code>, or a plain number for minutes "
+        f"(minimum 5 min):",
         parse_mode="HTML"
     )
     return AP_WAIT_CUSTOM
@@ -2819,14 +2984,14 @@ async def ap_got_custom_min(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not draft or idx is None or not 0 <= idx < len(draft.get("groups", [])):
         await update.message.reply_text("⚠️ Draft expired. Start a new campaign from ⬩➤ Auto Post.")
         return MAIN_MENU
-    try:
-        mins = int(raw)
-        if mins < 5:
-            raise ValueError
-    except ValueError:
-        await update.message.reply_text("⚠️ Send a number — minimum 5 minutes, or /cancel.")
+    secs = _parse_interval_seconds(raw)
+    if secs is None:
+        await update.message.reply_text(
+            "⚠️ Send an interval like 10m, 1h, 100000s, or a plain number "
+            "(minutes, minimum 5), or /cancel."
+        )
         return AP_WAIT_CUSTOM
-    draft["groups"][idx]["interval"] = mins
+    draft["groups"][idx]["interval"] = secs
     ctx.user_data.pop("ap_interval_idx", None)
     text, markup = _ap_interval_text(draft)
     await update.message.reply_text(text, parse_mode="HTML", reply_markup=markup)
@@ -2845,16 +3010,55 @@ async def ap_interval_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 # ─── AUTO-POST ENGINE (BACKGROUND LOOPS) ───────────────────────────────────────
 async def _send_autopost(client: TelegramClient, entity, msg: dict):
-    """Forward যখন source reachable, নাহলে সেভ করা exact text/media —
-    কখনো হাতে কপি-পেস্ট / retype করা হয় না।"""
+    """Forward যখন source reachable, নাহলে source-এ join করে আবার
+    forward চেষ্টা, তারপরও না হলে সেভ করা exact text/media —
+    কখনো হাতে কপি-পেস্ট / retype করা হয় না।
+    Returns ("forward", None) আসল forward হলে, ("copy", reason) কপি
+    হলে — যাতে owner-কে একবার জানানো যায় (Premium emoji হারায়)।"""
     src_chat = msg.get("src_chat")
     src_msg_id = msg.get("src_msg_id")
     if msg.get("kind") == "forward" and src_chat and src_msg_id:
         try:
             await client.forward_messages(entity, src_msg_id, from_peer=src_chat)
-            return
+            return ("forward", None)
         except Exception as e:
-            logging.warning(f"[AUTOPOST] forward failed, falling back to exact send: {e}")
+            logging.warning(f"[AUTOPOST] forward failed: {e} — source-join retry")
+            try:
+                # SOURCE-JOIN RETRY: source-এ জয়েন করে আবার forward।
+                _st = load_staging()
+                _sid = _staging_chat_id(_st)
+                _is_staging_src = False
+                try:
+                    _is_staging_src = bool(_sid) and str(src_chat).lstrip("-").isdigit() and int(src_chat) == _sid
+                except (TypeError, ValueError):
+                    _is_staging_src = False
+                if _is_staging_src and _st.get("link"):
+                    # staging source: link দিয়ে জয়েন করে আবার চেষ্টা
+                    src_entity = await _resolve_and_join(client, _st["link"])
+                elif str(src_chat).lstrip("-").isdigit():
+                    # numeric id: শুধু resolve (join করা যায় না) — অ্যাকাউন্ট
+                    # staging/source-এ আগেই জয়েন করা থাকে।
+                    src_entity = await client.get_entity(int(src_chat))
+                else:
+                    # username source: জয়েন করে আবার চেষ্টা
+                    src_entity = await _resolve_and_join(client, str(src_chat))
+                if src_entity is not None:
+                    await client.forward_messages(entity, src_msg_id, from_peer=src_chat)
+                    return ("forward", None)
+            except Exception as e2:
+                logging.warning(f"[AUTOPOST] source-join retry failed: {e2}")
+            _reason = f"forward from source failed ({type(e).__name__}: {str(e)[:60]})"
+            return await _send_autopost_copy(client, entity, msg, _reason)
+    if msg.get("kind") == "forward":
+        _r = "forward source not reachable (hidden origin)"
+    else:
+        _r = "typed text — no forward source (set staging with /staging)"
+    return await _send_autopost_copy(client, entity, msg, _r)
+
+
+async def _send_autopost_copy(client: TelegramClient, entity, msg: dict, reason: str):
+    """Fallback exact send — সেভ করা text/media হুবহু পাঠায় (কখনো retype নয়)।
+    Returns ("copy", reason) — Premium emoji / forward header হারাতে পারে।"""
     text = msg.get("text") or ""
     media = msg.get("media_path")
     if media and os.path.exists(media):
@@ -2863,16 +3067,19 @@ async def _send_autopost(client: TelegramClient, entity, msg: dict):
         await client.send_message(entity, text)
     else:
         raise RuntimeError("Nothing to post (empty message)")
+    return ("copy", reason)
 
 
 async def _post_to_group(camp: dict, g: dict, notify: bool = True) -> bool:
     """একটা গ্রুপে একবার পোস্ট — round-robin অ্যাকাউন্ট।
     শুধু ওই গ্রুপে জয়েন করা অ্যাকাউন্ট দিয়েই পোস্ট হয় (join-first-এ
     বাঁচানো joined লিস্ট); joined লিস্ট না থাকলে সব অ্যাকাউন্ট।
-    FloodWait হলে শুধু এই গ্রুপের পরের পোস্ট পিছিয়ে যায়, বাকিগুলো চলে।"""
+    FloodWait হলে শুধু এই গ্রুপের পরের পোস্ট পিছিয়ে যায়, বাকিগুলো চলে।
+    interval এখন সেকেন্ডে (সর্বনিম্ন 300 s)। পোস্ট কপি হিসেবে গেলে
+    primary owner-কে একবারই জানানো হয় (প্রতি পোস্টে নয়)।"""
     now = time.time()
     accounts = g.get("joined") or camp.get("accounts", [])
-    interval_s = max(5, int(g.get("interval", 10))) * 60
+    interval_s = max(300, int(g.get("interval", 600)))
     if not accounts:
         g["next_run"] = now + 3600
         return False
@@ -2888,12 +3095,24 @@ async def _post_to_group(camp: dict, g: dict, notify: bool = True) -> bool:
         entity = await _resolve_and_join(client, g["link"])
         if entity is None:
             raise RuntimeError("Could not resolve/join group")
-        await _send_autopost(client, entity, camp["msg"])
+        mode, copy_reason = await _send_autopost(client, entity, camp["msg"])
         g["last_post"] = now
         g["posts"] = g.get("posts", 0) + 1
         camp["total_posts"] = camp.get("total_posts", 0) + 1
         g["next_run"] = now + interval_s
-        logging.info(f"[AUTOPOST] {camp['id']} → {g['link']} via {phone}")
+        logging.info(f"[AUTOPOST] {camp['id']} → {g['link']} via {phone} [{mode}]")
+        if mode == "copy" and not camp.get("copy_warned"):
+            # COPY WARNING — একবারই (প্রতি পোস্টে নয়): কপি হলে Premium
+            # emoji + 'Forwarded from' হারায়, owner-কে জানাতেই হবে।
+            camp["copy_warned"] = True
+            _rsn = (copy_reason or "forward not possible").strip()
+            await _notify_primary_owner(
+                f"⚠️ COPY POST — {camp['id']}\n"
+                f"This post went as a COPY, not a forward.\n"
+                f"Premium emojis + 'Forwarded from' are lost.\n"
+                f"Reason: {_rsn[:120]}\n"
+                f"Fix: set a staging group with /staging."
+            )
         if notify:
             # প্রতি পোস্টের পর শুধু primary owner-কে একটা ছোট DM (গ্রুপ + সময়)।
             title = getattr(entity, "title", None) or g["link"]
@@ -3073,6 +3292,18 @@ async def _campaign_begin(chat_id: int, camp: dict, ctx: ContextTypes.DEFAULT_TY
             f"skipped — 2-group cap: {_skipped}")
         camp["accounts"] = _kept
     camp["cap_skipped"] = _skipped
+    camp["copy_warned"] = False  # নতুন run — কপি হলে আবার একবার জানানো হবে
+    # STAGING: campaign-এর মেসেজ staging থেকে forward হলে, সব অ্যাকাউন্ট
+    # staging গ্রুপে আছে কিনা নিশ্চিত করি (নতুন অ্যাকাউন্ট পরে অ্যাড হলে)।
+    _st = load_staging()
+    _sid = _staging_chat_id(_st)
+    _smsg = camp.get("msg") or {}
+    if _sid and _st.get("link"):
+        try:
+            if _smsg.get("src_chat") is not None and int(_smsg.get("src_chat")) == _sid:
+                await _join_accounts_to_link(list(camp.get("accounts", [])), _st["link"])
+        except (TypeError, ValueError):
+            pass
     _stop_campaign_task(camp["id"])
     join_ok, join_fail = await _campaign_join_all(chat_id, camp, ctx)
     camps = load_campaigns()
@@ -3097,10 +3328,10 @@ async def _start_campaign_from_draft(chat_id: int, draft: dict, ctx: ContextType
     for i, g in enumerate(draft["groups"]):
         groups.append({
             "link": g["link"],
-            "interval": max(5, int(g.get("interval", 10))),
+            "interval": max(300, int(g.get("interval", 600))),
             # প্রথম পোস্ট _campaign_begin-এ সাথে সাথে যায়; না পারলে
             # loop start+interval-এ আবার চেষ্টা করে।
-            "next_run": now + max(5, int(g.get("interval", 10))) * 60,
+            "next_run": now + max(300, int(g.get("interval", 600))),
             "last_post": None,
             "posts": 0,
             "joined": [],
@@ -3117,6 +3348,8 @@ async def _start_campaign_from_draft(chat_id: int, draft: dict, ctx: ContextType
         "rr_idx": 0,
         "join_ok": 0,
         "join_fail": 0,
+        "copy_warned": False,
+        "interval_unit": "s",
     }
     camps = load_campaigns()
     camps[cid] = camp
@@ -3861,6 +4094,161 @@ async def cmd_otp(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     return MAIN_MENU
 
 
+async def _staging_setup_task(link: str, bot):
+    """Background: staging গ্রুপে সব অ্যাকাউন্ট জয়েন করায়, chat id বের
+    করে staging.json-এ বাঁচায়, বট মেম্বার কিনা দেখে — ফলাফল primary
+    owner-কে DM করে।"""
+    ok, fail, chat_id = await _join_accounts_to_link(list(load_accounts().keys()), link)
+    st = load_staging()
+    title = st.get("title") or ""
+    if chat_id:
+        st["chat_id"] = chat_id
+        if not title:
+            try:
+                _ch = await bot.get_chat(chat_id)
+                title = getattr(_ch, "title", "") or ""
+                st["title"] = title
+            except Exception:
+                pass
+        save_staging(st)
+    bot_member = None
+    if chat_id:
+        try:
+            await bot.get_chat_member(chat_id, bot.id)
+            bot_member = True
+        except Exception:
+            bot_member = False
+    if not chat_id:
+        await _notify_primary_owner(
+            "⚠️ STAGING FAILED — could not resolve the staging link.\n"
+            "Check the link and make sure at least one account is saved.",
+            bot=bot,
+        )
+        return
+    _name = title or st.get("link") or str(chat_id)
+    _warn = ""
+    if bot_member is False:
+        _warn = ("\n⚠️ The bot is NOT in the staging group — add the bot "
+                 "there, or posts will fall back to copies.")
+    await _notify_primary_owner(
+        f"⬩➤ STAGING READY — {_name}\n"
+        f"👥 Accounts joined: {ok} ok, {fail} failed.{_warn}",
+        bot=bot,
+    )
+
+
+async def cmd_staging(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Hidden /staging — Owner-only। মেনুতে নেই, শুধু কমান্ড লিখে চালাতে হয়।
+    Usage:
+      /staging <group invite link | @username>  — staging গ্রুপ সেট করে
+      /staging            (গ্রুপের ভেতরে)      — ওই গ্রুপকেই staging করে
+      /staging            (DM-তে, আর্গুমেন্ট ছাড়া) — বর্তমান staging দেখায়
+      /staging off                          — staging বন্ধ করে
+    Staging গ্রুপে বট + সব অ্যাকাউন্ট থাকে; বট প্রথমে মেসেজটা ওখানে
+    forward করে, তারপর userbot-রা ওখান থেকে আসল forward করে টার্গেট
+    গ্রুপে পোস্ট করে — Premium emoji + 'Forwarded from' বাঁচে।"""
+    if not is_owner(update):
+        await update.message.reply_text("⛔ Only owner allowed.")
+        return MAIN_MENU
+    args = (update.message.text or "").split(None, 1)
+    arg = args[1].strip() if len(args) > 1 else ""
+    chat = update.effective_chat
+
+    if arg.lower() in ("off", "clear", "remove"):
+        save_staging({})
+        await update.message.reply_text(
+            "⬩➤ Staging OFF — campaigns will post as before "
+            "(direct forward, then exact send)."
+        )
+        return MAIN_MENU
+
+    if not arg:
+        if chat is not None and chat.type in ("group", "supergroup"):
+            # গ্রুপের ভেতরে /staging — ওই গ্রুপই staging।
+            chat_id = int(chat.id)
+            title = getattr(chat, "title", "") or ""
+            st = {"link": None, "chat_id": chat_id, "title": title}
+            invite = None
+            try:
+                _il = await ctx.bot.create_chat_invite_link(chat_id)
+                invite = getattr(_il, "invite_link", None)
+            except Exception:
+                invite = None
+            if invite:
+                st["link"] = invite
+            save_staging(st)
+            if invite:
+                asyncio.create_task(_staging_setup_task(invite, ctx.bot))
+                await update.message.reply_text(
+                    f"⬩➤ Staging set to this group (<b>{_h(title)}</b>).\n"
+                    f"Joining all accounts now — I'll DM when ready.",
+                    parse_mode="HTML",
+                )
+            else:
+                await update.message.reply_text(
+                    f"⬩➤ Staging set to this group (<b>{_h(title)}</b>).\n"
+                    f"I couldn't create an invite link (make me admin) — "
+                    f"paste the group's invite link in DM with "
+                    f"<code>/staging &lt;link&gt;</code> so the accounts "
+                    f"can join it.",
+                    parse_mode="HTML",
+                )
+            return MAIN_MENU
+        st = load_staging()
+        if not st:
+            await update.message.reply_text(
+                "⬩➤ <b>STAGING — NOT SET</b>\n━━━━━━━━━━━━━━━━━━━━\n\n"
+                "Usage:\n"
+                "  <code>/staging &lt;group invite link&gt;</code>\n"
+                "  (or send /staging inside the staging group)\n\n"
+                "Staging group = the bot forwards your message there "
+                "first, then the accounts true-forward it into the "
+                "target groups — Premium emojis + 'Forwarded from' stay.",
+                parse_mode="HTML",
+            )
+            return MAIN_MENU
+        await update.message.reply_text(
+            "⬩➤ <b>STAGING — SET</b>\n━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"Group: <code>{_h(str(st.get('title') or st.get('link') or ''))}</code>\n"
+            f"Chat ID: <code>{st.get('chat_id') or '—'}</code>\n\n"
+            "Turn off with <code>/staging off</code>.",
+            parse_mode="HTML",
+        )
+        return MAIN_MENU
+
+    # /staging <link> — DM থেকে।
+    if not _valid_group_link(arg):
+        await update.message.reply_text(
+            "⚠️ Send a valid group link (@name, t.me/..., or t.me/+...)."
+        )
+        return MAIN_MENU
+    kind, val = _parse_group_link(arg)
+    chat_id = None
+    title = ""
+    if kind == "username":
+        try:
+            _ch = await ctx.bot.get_chat("@" + val)
+            chat_id = int(_ch.id)
+            title = getattr(_ch, "title", "") or ""
+        except Exception as e:
+            logging.warning(f"[STAGING] get_chat @{val} failed: {e}")
+    save_staging({"link": arg, "chat_id": chat_id, "title": title})
+    if not load_accounts():
+        await update.message.reply_text(
+            "⬩➤ Staging link saved — but no accounts are saved yet.\n"
+            "Add an account first, then run /staging again so the "
+            "accounts can join the staging group."
+        )
+        return MAIN_MENU
+    asyncio.create_task(_staging_setup_task(arg, ctx.bot))
+    await update.message.reply_text(
+        "⬩➤ Staging link saved.\n"
+        "Joining all accounts into the staging group now — "
+        "I'll DM when ready."
+    )
+    return MAIN_MENU
+
+
 async def otp_page_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not is_owner_user(q.from_user.id):
@@ -4554,6 +4942,7 @@ async def main():
     app.add_handler(CommandHandler("rm",     cmd_rm))
     app.add_handler(CommandHandler("admins", cmd_admins))
     app.add_handler(CommandHandler("backup", cmd_backup))
+    app.add_handler(CommandHandler("staging", cmd_staging))
     app.add_error_handler(global_error_handler)
 
     print(f"🤖 Bot Lite starting... (DATA_DIR={DATA_DIR})")

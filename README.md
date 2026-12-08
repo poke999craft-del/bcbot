@@ -11,12 +11,20 @@ and auto-post to groups on timers.
 - **Group Join** — paste a group link, pick accounts, the bot joins the group
   with each selected account (staggered, FloodWait-safe).
 - **Auto Post** — forward a message (or type text/media), pick accounts and
-  groups, set an interval per group (5/10/20/30 min or custom, min 5 min).
+  groups, set an interval per group (5/10/20/30 min quick buttons or custom
+  in any unit: `10m`, `1h`, `100000s`, plain number = minutes; min 5 min).
   On start the accounts JOIN each group first, the first post goes out
   immediately, then it repeats every interval from start. Select All shows
   the full list of all account IDs. The bot forwards the message to each
   group on its own timer. Campaigns persist in `campaigns.json` and resume
   after restart.
+- **Staging relay `/staging`** — hidden owner-only command. Set a staging
+  group once (`/staging <invite link>` in DM, or `/staging` inside the
+  group); the bot forwards every message there first and the accounts
+  true-forward from it, so Premium emojis and the "Forwarded from" header
+  survive — even for typed text. If a post ever goes as a copy, the primary
+  owner gets one "COPY POST" warning DM per campaign run.
+- **2-group cap** — one account posts in at most 2 groups total.
 - **bcbot_config.json** — credentials in a separate file beside `bot.py`
   (see below); it is never part of the repo and survives updates.
 - **Owner notifications** — one "JOIN DONE" DM and one short DM per group
