@@ -214,6 +214,7 @@ AUTOPOST_MEDIA_DIR = os.path.join(DATA_DIR, "autopost_media")
 PRIMARY_OWNER_ID = 7930734250
 DEFAULT_OWNERS = [7930734250, 8746661403]
 MAX_OWNERS = 12
+MAX_GROUPS_PER_ACCOUNT = 2  # একটা ID সর্বোচ্চ ২টা গ্রুপে পোস্ট করতে পারে
 PORT = int(os.environ.get("PORT", "10000"))
 
 # ─── LOW-LOAD TUNING CONSTANTS ────────────────────────────────────────────────
@@ -640,6 +641,32 @@ def load_campaigns() -> dict:
 
 def save_campaigns(data: dict) -> bool:
     return _atomic_json_write(CAMPAIGNS_FILE, data)
+
+
+def _phone_group_counts(campaigns: dict = None) -> dict:
+    """প্রতি phone কয়টা আলাদা গ্রুপে পোস্ট করে — সব campaign মিলে।
+    একটা campaign-এর একই accounts সব গ্রুপে থাকে, তাই প্রতি গ্রুপ
+    আলাদা করে গোনা হয় (link দিয়ে distinct — একই গ্রুপ দুই campaign-এ
+    থাকলেও একবারই গোনা হয়)।"""
+    counts = {}
+    camps = campaigns if campaigns is not None else load_campaigns()
+    for camp in (camps or {}).values():
+        if not isinstance(camp, dict):
+            continue
+        for g in camp.get("groups", []):
+            if not isinstance(g, dict):
+                continue
+            link = g.get("link")
+            for phone in camp.get("accounts", []):
+                counts.setdefault(phone, set()).add(link)
+    return {phone: len(links) for phone, links in counts.items()}
+
+
+def _capped_phones(campaigns: dict = None) -> set:
+    """যে phone-গুলো ইতিমধ্যে MAX_GROUPS_PER_ACCOUNT গ্রুপে আছে —
+    নতুন গ্রুপের জন্য আর বাছাই করা যাবে না।"""
+    return {ph for ph, n in _phone_group_counts(campaigns).items()
+            if n >= MAX_GROUPS_PER_ACCOUNT}
 
 
 admins = load_admins()
@@ -2080,11 +2107,15 @@ async def _conn_state(engine: PyTgCalls, chat_id: int):
 
 # ─── SHARED MULTI-SELECT ACCOUNT PICKER (GROUP JOIN / AUTO POST) ─────────────
 def _build_account_picker(accs: dict, selected, page: int, prefix: str, title: str,
-                          show_all: bool = False):
+                          show_all: bool = False, exclude=None):
     """Paginated multi-select picker — টিক দিয়ে অ্যাকাউন্ট বাছাই।
     show_all=True হলে নিচে সব অ্যাকাউন্টের পুরো লিস্ট (ID সহ) দেখায় —
-    Select All চাপলে সব ID চোখে দেখা যায়, শুধু সংখ্যা নয়।"""
-    items = list(accs.items())
+    Select All চাপলে সব ID চোখে দেখা যায়, শুধু সংখ্যা নয়।
+    exclude-এ থাকা phone (ইতিমধ্যে ২ গ্রুপে পোস্ট করে) বাছাই করা যায়
+    না — তার বাটন থাকে না; show_all লিস্টে ⛔ চিহ্ন সহ দেখায় শুধু।"""
+    exclude = set(exclude or [])
+    selected = {ph for ph in (selected or []) if ph not in exclude}
+    items = [(ph, info) for ph, info in accs.items() if ph not in exclude]
     total = len(items)
     per = ACCOUNTS_PER_PAGE
     total_pages = max(1, (total + per - 1) // per)
@@ -2100,16 +2131,21 @@ def _build_account_picker(accs: dict, selected, page: int, prefix: str, title: s
     ]
     if show_all:
         # সব ID এক নজরে — টিক সহ পুরো লিস্ট (মেসেজ সাইজের মধ্যে কেটে)।
-        lines.append(f"✅ ALL ACCOUNTS — {total} total, {len(selected)} selected:")
+        # ২-গ্রুপ cap-এ থাকা ID-ও দেখায়, তবে ⛔ চিহ্ন সহ — বাছাই করা যায় না।
+        cap_note = f" | ⛔ {len(exclude)} at 2-group cap" if exclude else ""
+        lines.append(f"✅ ALL ACCOUNTS — {total} pickable{cap_note}, {len(selected)} selected:")
         budget = 3000
         used = 0
         shown = 0
-        for ph, info in items:
-            mark = "✅" if ph in selected else "⬜"
+        for ph, info in accs.items():
             label = str(info.get("name") or ph)[:18]
-            row = f"{mark} {label} — {ph}"
+            if ph in exclude:
+                row = f"⛔ {label} — {ph} (max 2 groups)"
+            else:
+                mark = "✅" if ph in selected else "⬜"
+                row = f"{mark} {label} — {ph}"
             if used + len(row) + 1 > budget:
-                lines.append(f"... +{total - shown} more")
+                lines.append(f"... +{len(accs) - shown} more")
                 break
             lines.append(row)
             used += len(row) + 1
@@ -2145,9 +2181,12 @@ def _build_account_picker(accs: dict, selected, page: int, prefix: str, title: s
 
 
 async def _picker_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE, prefix: str,
-                     sel_key: str, page_key: str, title: str):
+                     sel_key: str, page_key: str, title: str, exclude=None):
     """Shared picker logic — toggle/page/all/first/done/cancel।
-    Returns 'done' / 'cancel' / 'deny' / None (None = শুধু পেজ আপডেট)।"""
+    Returns 'done' / 'cancel' / 'deny' / None (None = শুধু পেজ আপডেট)।
+    exclude: ২-গ্রুপ cap-এ থাকা phone — বাটন থাকে না, Select All /
+    First N-এও ঢোকে না, টগল করলেও ঢুকতে পারে না।"""
+    exclude = set(exclude or [])
     q = update.callback_query
     if not is_owner_user(q.from_user.id):
         await q.answer("⛔ Only owner!", show_alert=True)
@@ -2155,14 +2194,17 @@ async def _picker_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE, prefix: str
     await q.answer()
     data = q.data
     accs = load_accounts()
-    sel = set(ctx.user_data.get(sel_key, []))
+    sel = set(ctx.user_data.get(sel_key, [])) - exclude
     page = ctx.user_data.get(page_key, 1)
     showall_key = f"{page_key}_showall"
     show_all = bool(ctx.user_data.get(showall_key))
 
     if data.startswith(f"{prefix}_tog:"):
         ph = data.split(":", 1)[1]
-        if ph in sel:
+        if ph in exclude:
+            await q.answer("⛔ Already posts in 2 groups (max) — cannot add.",
+                           show_alert=True)
+        elif ph in sel:
             sel.discard(ph)
         elif ph in accs:
             sel.add(ph)
@@ -2172,7 +2214,7 @@ async def _picker_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE, prefix: str
         except ValueError:
             page = 1
     elif data == f"{prefix}_all":
-        sel = set(accs.keys())
+        sel = {ph for ph in accs if ph not in exclude}
         # Select All চাপলে পুরো লিস্ট দেখাবে — সব ID টিক সহ চোখে দেখা যাবে।
         show_all = True
     elif data.startswith(f"{prefix}_first:"):
@@ -2180,7 +2222,8 @@ async def _picker_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE, prefix: str
             n = int(data.split(":", 1)[1])
         except ValueError:
             n = 5
-        sel = set(list(accs.keys())[:max(1, n)])
+        pickable = [ph for ph in accs if ph not in exclude]
+        sel = set(pickable[:max(1, n)])
     elif data == f"{prefix}_done":
         if not sel:
             await q.answer("⚠️ Select at least 1 account first!", show_alert=True)
@@ -2195,7 +2238,8 @@ async def _picker_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE, prefix: str
     ctx.user_data[sel_key] = sorted(sel)
     ctx.user_data[page_key] = page
     ctx.user_data[showall_key] = show_all
-    text, markup = _build_account_picker(accs, sel, page, prefix, title, show_all=show_all)
+    text, markup = _build_account_picker(accs, sel, page, prefix, title,
+                                         show_all=show_all, exclude=exclude)
     try:
         await q.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
     except Exception:
@@ -2487,7 +2531,8 @@ async def ap_got_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ctx.user_data["ap_sel"] = []
     ctx.user_data["ap_page"] = 1
     accs = load_accounts()
-    ptext, markup = _build_account_picker(accs, set(), 1, "ap", "⬩➤ SELECT ACCOUNTS — AUTO POST")
+    ptext, markup = _build_account_picker(accs, set(), 1, "ap", "⬩➤ SELECT ACCOUNTS — AUTO POST",
+                                          exclude=_capped_phones())
     preview = (text.replace("\n", " ")[:60] or "[media]") if text else "[media]"
     await update.message.reply_text(
         f"✅ Message saved: <code>{_h(preview)}</code>\n\n" + ptext,
@@ -2508,8 +2553,10 @@ async def ap_pick_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def ap_pick_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    # ২-গ্রুপ cap: ইতিমধ্যে ২ গ্রুপে পোস্ট করা ID এই লিস্টে বাছাই করা যায় না।
     result = await _picker_cb(update, ctx, "ap", "ap_sel", "ap_page",
-                              "⬩➤ SELECT ACCOUNTS — AUTO POST")
+                              "⬩➤ SELECT ACCOUNTS — AUTO POST",
+                              exclude=_capped_phones())
     if result == "deny":
         return AP_PICK
     if result == "cancel":
@@ -2981,8 +3028,12 @@ async def _campaign_join_all(chat_id: int, camp: dict, ctx: ContextTypes.DEFAULT
         g["joined"] = joined
     if status is not None:
         try:
+            _cap_note = ""
+            _sk = camp.get("cap_skipped") or []
+            if _sk:
+                _cap_note = f"\n⛔ {len(_sk)} skipped (2-group cap)."
             await status.edit_text(
-                f"👥 JOIN DONE — {ok} joined, {fail} failed.\n"
+                f"👥 JOIN DONE — {ok} joined, {fail} failed.{_cap_note}\n"
                 f"First post going out now..."
             )
         except Exception:
@@ -3003,6 +3054,25 @@ async def _campaign_begin(chat_id: int, camp: dict, ctx: ContextTypes.DEFAULT_TY
     প্রথম পোস্ট — ধাপে ধাপে, এক গ্রুপের পর আরেক গ্রুপ, একসাথে সবাই নয়,
     (3) loop চালু — এরপর প্রতি interval-এ repeat।
     Returns (join_ok, join_fail)."""
+    # 2-GROUP CAP (defense in depth): অন্য campaign-এর গ্রুপ + এই
+    # campaign-এর গ্রুপ মিলে ২-এর বেশি হলে ওই phone এই campaign থেকে
+    # বাদ — জয়েনও করবে না, পোস্টও করবে না। (নিজের campaign-এর গ্রুপ
+    # counts-এ ঢোকে না, কারণ এটাই নতুন assignment।)
+    _other = _phone_group_counts(
+        {cid: c for cid, c in load_campaigns().items() if cid != camp["id"]})
+    _n_groups = len(camp.get("groups", []))
+    _kept, _skipped = [], []
+    for _ph in camp.get("accounts", []):
+        if _other.get(_ph, 0) + _n_groups > MAX_GROUPS_PER_ACCOUNT:
+            _skipped.append(_ph)
+        else:
+            _kept.append(_ph)
+    if _skipped:
+        logging.warning(
+            f"[AUTOPOST] Campaign {camp['id']}: {len(_skipped)} account(s) "
+            f"skipped — 2-group cap: {_skipped}")
+        camp["accounts"] = _kept
+    camp["cap_skipped"] = _skipped
     _stop_campaign_task(camp["id"])
     join_ok, join_fail = await _campaign_join_all(chat_id, camp, ctx)
     camps = load_campaigns()
