@@ -868,113 +868,10 @@ async def menu_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await live_start(update, ctx)
     elif "Leave Live" in t:
         return await live_leave_reply(update, ctx)
-    # DIRECT POST: admin/owner শুধু লিখে দিলেই পোস্ট auto-forward হয় —
-    # campaign / picker / গ্রুপ লিংক / interval লাগে না।
-    _t = (t or "").strip()
-    if _t and not _t.startswith("/"):
-        return await direct_post(update, ctx)
     await update.message.reply_text(
         "Please use the buttons 👇",
         reply_markup=_kb_for_chat(update.effective_chat.id)
     )
-    return MAIN_MENU
-
-
-async def direct_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """DIRECT POST: owner/admin শুধু লিখে দিলেই পোস্ট auto-forward হয়।
-    কোনো campaign, picker, গ্রুপ লিংক, interval লাগে না — লেখা পোস্ট
-    active campaign-গুলোর গ্রুপে সাথে সাথে যায়। Staging relay পেছনে
-    চুপচাপ কাজ করে (লেখা পোস্টকে আসল forward বানায় — Premium emoji +
-    header বাঁচে); কপি কখনো না, staging না থাকলে পোস্ট যায় না।"""
-    if not is_admin(update):
-        await update.message.reply_text("⛔ Only owner/admin allowed.")
-        return ConversationHandler.END
-    msg = update.message
-    text = (msg.text or msg.caption or "").strip()
-    if not text:
-        await update.message.reply_text("⚠️ Send a text message.")
-        return MAIN_MENU
-    # TARGET GROUPS: active campaign-গুলোর গ্রুপ (dedup)।
-    groups = []
-    seen = set()
-    for c in load_campaigns().values():
-        if not c.get("active"):
-            continue
-        for g in c.get("groups", []):
-            link = (g.get("link") or "").strip()
-            if link and link not in seen:
-                seen.add(link)
-                groups.append(link)
-    if not groups:
-        await update.message.reply_text(
-            "⚠️ No active campaign groups — make one campaign first "
-            "(Auto Post → New Campaign), then just type here and it will post."
-        )
-        return MAIN_MENU
-    accounts = list(load_accounts().keys())
-    if not accounts:
-        await update.message.reply_text("⚠️ No accounts saved yet.")
-        return MAIN_MENU
-    # SILENT STAGING: লেখা পোস্ট staging-এ forward করে আসল forward-এর
-    # source বানাই (Premium emoji + header বাঁচে)।
-    src_chat = None
-    src_msg_id = None
-    _st = load_staging()
-    _sid = _staging_chat_id(_st)
-    if _sid:
-        _fwd = None
-        for _try in range(2):
-            try:
-                _fwd = await ctx.bot.forward_message(
-                    chat_id=_sid,
-                    from_chat_id=update.effective_chat.id,
-                    message_id=msg.message_id,
-                )
-                break
-            except Exception as e:
-                _fwd = None
-                logging.warning(f"[DIRECT] staging forward failed (try {_try + 1}/2): {e}")
-                if _try == 0:
-                    await asyncio.sleep(2)
-        if _fwd is not None:
-            src_chat = _sid
-            src_msg_id = int(_fwd.message_id)
-    if not src_chat:
-        await update.message.reply_text(
-            "⚠️ Direct post NOT sent — staging is not working (bot must be "
-            "in the staging group). Set /staging, then type again. "
-            "It will never post as a copy."
-        )
-        return MAIN_MENU
-    camp = {
-        "id": f"direct{int(time.time())}",
-        "msg": {
-            "kind": "forward",
-            "text": text,
-            "src_chat": src_chat,
-            "src_msg_id": src_msg_id,
-            "media_path": None,
-            "dm_chat_id": int(update.effective_chat.id),
-            "dm_message_id": int(msg.message_id),
-        },
-        "accounts": accounts,
-        "rr_idx": 0,
-        "total_posts": 0,
-        "fwd_warned": False,
-    }
-    ok = 0
-    fail = 0
-    for link in groups:
-        g = {"link": link, "interval": 300, "posts": 0, "joined": []}
-        if await _post_to_group(camp, g, bot=ctx.bot):
-            ok += 1
-        else:
-            fail += 1
-    if fail:
-        await update.message.reply_text(
-            f"⬩➤ Direct post: ✅ {ok} groups posted, ❌ {fail} failed "
-            f"(skipped, not copied).\nCheck staging + Check Accounts."
-        )
     return MAIN_MENU
 
 
@@ -2711,35 +2608,30 @@ async def ap_got_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             except (TypeError, ValueError):
                 src_msg_id = None
 
-    # FORWARD-ONLY: staging-এ forward না হলে পোস্ট কপি হবে না — কখনো না।
+    # STAGING RELAY: staging গ্রুপ সেট থাকলে বট প্রথমে এই মেসেজটা
+    # staging গ্রুপে forward করে — তারপর userbot-রা ওখান থেকে আসল
+    # forward করে টার্গেট গ্রুপে পোস্ট করে (Premium emoji + header বাঁচে)।
+    # Typed text-ও এভাবে forward হয় (নাহলে তার কোনো forward source নেই)।
     staged_ok = False
     _st = load_staging()
     _sid = _staging_chat_id(_st)
     if _sid:
-        _fwd = None
-        for _try in range(2):
-            try:
-                _fwd = await ctx.bot.forward_message(
-                    chat_id=_sid,
-                    from_chat_id=update.effective_chat.id,
-                    message_id=msg.message_id,
-                )
-                break
-            except Exception as e:
-                _fwd = None
-                logging.warning(f"[STAGING] Bot forward to staging failed (try {_try + 1}/2): {e}")
-                if _try == 0:
-                    await asyncio.sleep(2)
-        if _fwd is not None:
+        try:
+            _fwd = await ctx.bot.forward_message(
+                chat_id=_sid,
+                from_chat_id=update.effective_chat.id,
+                message_id=msg.message_id,
+            )
             src_chat = _sid
             src_msg_id = int(_fwd.message_id)
             staged_ok = True
-        else:
+        except Exception as e:
+            logging.warning(f"[STAGING] Bot forward to staging failed: {e}")
             try:
                 await update.message.reply_text(
-                    "⚠️ Staging forward failed — the bot must be in the "
-                    "staging group. Add the bot there, then forward the "
-                    "post again. This post will NOT be posted as a copy."
+                    "⚠️ Staging forward failed — add the bot to the staging "
+                    "group, then try again. (This message will post without "
+                    "the staging relay.)"
                 )
             except Exception:
                 pass
@@ -2750,10 +2642,6 @@ async def ap_got_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "src_chat": src_chat,
         "src_msg_id": src_msg_id,
         "media_path": media_path,
-        # DM-এর আসল মেসেজ — পোস্টের সময় staging ঠিক থাকলে ওখান থেকে
-        # আবার stage করা যায় (late staging)।
-        "dm_chat_id": int(update.effective_chat.id),
-        "dm_message_id": int(msg.message_id),
     }
     ctx.user_data["ap_sel"] = []
     ctx.user_data["ap_page"] = 1
@@ -3122,11 +3010,11 @@ async def ap_interval_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 # ─── AUTO-POST ENGINE (BACKGROUND LOOPS) ───────────────────────────────────────
 async def _send_autopost(client: TelegramClient, entity, msg: dict):
-    """FORWARD-ONLY: আসল forward ছাড়া কোনো forward পোস্ট যায় না — কপি
-    কখনো না। Returns ("forward", None) আসল forward হলে, ("text", None)
-    নিজের লেখা/মিডিয়া হলে (forward-এর কিছু নেই — কারো পোস্টের কপি নয়),
-    ("skipped", reason) forward না হলে — পোস্ট বাদ, পরের interval-এ
-    আবার চেষ্টা।"""
+    """Forward যখন source reachable, নাহলে source-এ join করে আবার
+    forward চেষ্টা, তারপরও না হলে সেভ করা exact text/media —
+    কখনো হাতে কপি-পেস্ট / retype করা হয় না।
+    Returns ("forward", None) আসল forward হলে, ("copy", reason) কপি
+    হলে — যাতে owner-কে একবার জানানো যায় (Premium emoji হারায়)।"""
     src_chat = msg.get("src_chat")
     src_msg_id = msg.get("src_msg_id")
     if msg.get("kind") == "forward" and src_chat and src_msg_id:
@@ -3160,10 +3048,17 @@ async def _send_autopost(client: TelegramClient, entity, msg: dict):
             except Exception as e2:
                 logging.warning(f"[AUTOPOST] source-join retry failed: {e2}")
             _reason = f"forward from source failed ({type(e).__name__}: {str(e)[:60]})"
-            return ("skipped", _reason)
+            return await _send_autopost_copy(client, entity, msg, _reason)
     if msg.get("kind") == "forward":
-        return ("skipped", "forward source not reachable (hidden origin) — set staging with /staging and make sure the bot is in the staging group")
-    # kind == "text": নিজের লেখা / নিজের মিডিয়া — forward-এর কিছু নেই।
+        _r = "forward source not reachable (hidden origin)"
+    else:
+        _r = "typed text — no forward source (set staging with /staging)"
+    return await _send_autopost_copy(client, entity, msg, _r)
+
+
+async def _send_autopost_copy(client: TelegramClient, entity, msg: dict, reason: str):
+    """Fallback exact send — সেভ করা text/media হুবহু পাঠায় (কখনো retype নয়)।
+    Returns ("copy", reason) — Premium emoji / forward header হারাতে পারে।"""
     text = msg.get("text") or ""
     media = msg.get("media_path")
     if media and os.path.exists(media):
@@ -3172,52 +3067,29 @@ async def _send_autopost(client: TelegramClient, entity, msg: dict):
         await client.send_message(entity, text)
     else:
         raise RuntimeError("Nothing to post (empty message)")
-    return ("text", None)
+    return ("copy", reason)
 
 
-async def _post_to_group(camp: dict, g: dict, notify: bool = True, bot=None) -> bool:
+async def _post_to_group(camp: dict, g: dict, notify: bool = True) -> bool:
     """একটা গ্রুপে একবার পোস্ট — round-robin থেকে শুরু করে সব অ্যাকাউন্ট
     চেষ্টা করে (একটা মরলেও পরেরটা পোস্ট দেয়)।
     শুধু ওই গ্রুপে জয়েন করা অ্যাকাউন্ট দিয়েই পোস্ট হয় (join-first-এ
     বাঁচানো joined লিস্ট); joined লিস্ট না থাকলে সব অ্যাকাউন্ট।
     FloodWait হলে শুধু এই গ্রুপের পরের পোস্ট পিছিয়ে যায়, বাকিগুলো চলে।
-    interval এখন সেকেন্ডে (সর্বনিম্ন 300 s)। পোস্ট forward না হলে বাদ
-    যায় (কপি কখনো না) — primary owner-কে একবারই জানানো হয় (প্রতি
-    পোস্টে নয়)।"""
+    interval এখন সেকেন্ডে (সর্বনিম্ন 300 s)। পোস্ট কপি হিসেবে গেলে
+    primary owner-কে একবারই জানানো হয় (প্রতি পোস্টে নয়)।"""
     now = time.time()
     accounts = g.get("joined") or camp.get("accounts", [])
     interval_s = max(300, int(g.get("interval", 600)))
     if not accounts:
         g["next_run"] = now + 3600
         return False
-    # LATE STAGING: forward পোস্টের source নেই (capture-এর সময় staging
-    # কাজ করেনি) কিন্তু staging এখন সেট থাকলে — DM-এর আসল মেসেজটা
-    # এখন staging-এ forward করে source বানাই। কপি কখনো না।
-    _m = camp.get("msg") or {}
-    if _m.get("kind") == "forward" and not (_m.get("src_chat") and _m.get("src_msg_id")) and bot is not None:
-        _st = load_staging()
-        _sid = _staging_chat_id(_st)
-        _dm_chat = _m.get("dm_chat_id")
-        _dm_mid = _m.get("dm_message_id")
-        if _sid and _dm_chat and _dm_mid:
-            try:
-                _fwd = await bot.forward_message(chat_id=_sid, from_chat_id=_dm_chat, message_id=_dm_mid)
-                _m["src_chat"] = _sid
-                _m["src_msg_id"] = int(_fwd.message_id)
-                camp["msg"] = _m
-                _camps_now = load_campaigns()
-                _camps_now[camp["id"]] = camp
-                save_campaigns(_camps_now)
-                logging.info(f"[AUTOPOST] {camp['id']} late-staged message into staging group")
-            except Exception as e:
-                logging.warning(f"[AUTOPOST] {camp['id']} late staging failed: {e}")
     # MULTI-ACCOUNT RETRY: round-robin থেকে শুরু করে প্রতিটা অ্যাকাউন্ট
     # চেষ্টা করি — একটা মরা/কিকড অ্যাকাউন্ট যেন পুরো পোস্ট আটকাতে না পারে।
     # (আগে শুধু একটাই চেষ্টা হতো — ওই একটা মরলেই "পোস্টও করে না" হতো।)
     base = camp.get("rr_idx", 0) % len(accounts)
     order = [accounts[(base + k) % len(accounts)] for k in range(len(accounts))]
     flood_wait = 0
-    skip_reason = None
     saved = load_accounts()
     for phone in order:
         info = saved.get(phone)
@@ -3228,7 +3100,7 @@ async def _post_to_group(camp: dict, g: dict, notify: bool = True, bot=None) -> 
             entity = await _resolve_and_join(client, g["link"])
             if entity is None:
                 raise RuntimeError("Could not resolve/join group")
-            mode, skip_reason = await _send_autopost(client, entity, camp["msg"])
+            mode, copy_reason = await _send_autopost(client, entity, camp["msg"])
         except FloodWaitError as e:
             flood_wait = max(flood_wait, max(1, int(e.seconds)))
             logging.warning(f"[AUTOPOST] {camp['id']} FloodWait {e.seconds}s for {phone} — next account")
@@ -3236,18 +3108,25 @@ async def _post_to_group(camp: dict, g: dict, notify: bool = True, bot=None) -> 
         except Exception as e:
             logging.warning(f"[AUTOPOST] {camp['id']} post failed {g['link']} via {phone}: {e} — next account")
             continue
-        if mode == "skipped":
-            # FORWARD-ONLY: এই অ্যাকাউন্ট দিয়ে forward হলো না — কপি না
-            # করে পরের অ্যাকাউন্ট চেষ্টা করি।
-            logging.warning(f"[AUTOPOST] {camp['id']} forward skipped via {phone}: {skip_reason}")
-            continue
-        # SUCCESS — এই অ্যাকাউন্ট দিয়ে পোস্ট গেছে (forward / নিজের লেখা)।
+        # SUCCESS — এই অ্যাকাউন্ট দিয়ে পোস্ট গেছে।
         camp["rr_idx"] = (base + order.index(phone) + 1) % len(accounts)
         g["last_post"] = now
         g["posts"] = g.get("posts", 0) + 1
         camp["total_posts"] = camp.get("total_posts", 0) + 1
         g["next_run"] = now + interval_s
         logging.info(f"[AUTOPOST] {camp['id']} → {g['link']} via {phone} [{mode}]")
+        if mode == "copy" and not camp.get("copy_warned"):
+            # COPY WARNING — একবারই (প্রতি পোস্টে নয়): কপি হলে Premium
+            # emoji + 'Forwarded from' হারায়, owner-কে জানাতেই হবে।
+            camp["copy_warned"] = True
+            _rsn = (copy_reason or "forward not possible").strip()
+            await _notify_primary_owner(
+                f"⚠️ COPY POST — {camp['id']}\n"
+                f"This post went as a COPY, not a forward.\n"
+                f"Premium emojis + 'Forwarded from' are lost.\n"
+                f"Reason: {_rsn[:120]}\n"
+                f"Fix: set a staging group with /staging."
+            )
         if notify:
             # প্রতি পোস্টের পর শুধু primary owner-কে একটা ছোট DM (গ্রুপ + সময়)।
             title = getattr(entity, "title", None) or g["link"]
@@ -3257,17 +3136,6 @@ async def _post_to_group(camp: dict, g: dict, notify: bool = True, bot=None) -> 
     # সব অ্যাকাউন্ট ব্যর্থ — FloodWait থাকলে ওই সময় পরে, নাহলে interval পরে আবার।
     g["next_run"] = now + (flood_wait if flood_wait else interval_s)
     logging.warning(f"[AUTOPOST] {camp['id']} all accounts failed for {g['link']}")
-    if skip_reason and not camp.get("fwd_warned"):
-        # FORWARD-FAILED WARNING — একবারই (প্রতি পোস্টে নয়): পোস্ট বাদ
-        # গেছে, কপি হয়নি — owner-কে জানাতেই হবে।
-        camp["fwd_warned"] = True
-        _rsn = (skip_reason or "forward not possible").strip()
-        await _notify_primary_owner(
-            f"⚠️ FORWARD FAILED — {camp['id']}\n"
-            f"This post was SKIPPED, not copied.\n"
-            f"Reason: {_rsn[:120]}\n"
-            f"Fix: /staging (bot must be in the staging group) + Check Accounts."
-        )
     return False
 
 
@@ -3441,7 +3309,7 @@ async def _campaign_begin(chat_id: int, camp: dict, ctx: ContextTypes.DEFAULT_TY
             f"skipped — 2-group cap: {_skipped}")
         camp["accounts"] = _kept
     camp["cap_skipped"] = _skipped
-    camp["fwd_warned"] = False  # নতুন run — forward না হলে আবার একবার জানানো হবে
+    camp["copy_warned"] = False  # নতুন run — কপি হলে আবার একবার জানানো হবে
     # STAGING: campaign-এর মেসেজ staging থেকে forward হলে, সব অ্যাকাউন্ট
     # staging গ্রুপে আছে কিনা নিশ্চিত করি (নতুন অ্যাকাউন্ট পরে অ্যাড হলে)।
     _st = load_staging()
@@ -3462,7 +3330,7 @@ async def _campaign_begin(chat_id: int, camp: dict, ctx: ContextTypes.DEFAULT_TY
     for i, g in enumerate(camp.get("groups", [])):
         if i > 0:
             await asyncio.sleep(random.uniform(2.0, 5.0))
-        await _post_to_group(camp, g, bot=ctx.bot)
+        await _post_to_group(camp, g)
     camps = load_campaigns()
     camps[camp["id"]] = camp
     save_campaigns(camps)
@@ -3497,7 +3365,7 @@ async def _start_campaign_from_draft(chat_id: int, draft: dict, ctx: ContextType
         "rr_idx": 0,
         "join_ok": 0,
         "join_fail": 0,
-        "fwd_warned": False,
+        "copy_warned": False,
         "interval_unit": "s",
     }
     camps = load_campaigns()
@@ -3671,7 +3539,7 @@ async def ap_now_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     fail = 0
     for g in camp.get("groups", []):
         # Post Now-এর নিজের summary মেসেজই আছে — আলাদা DM নয়।
-        if await _post_to_group(camp, g, notify=False, bot=ctx.bot):
+        if await _post_to_group(camp, g, notify=False):
             ok += 1
         else:
             fail += 1
@@ -4250,16 +4118,6 @@ async def _staging_setup_task(link: str, bot):
     ok, fail, chat_id = await _join_accounts_to_link(list(load_accounts().keys()), link)
     st = load_staging()
     title = st.get("title") or ""
-    # BOT RESOLVE: অ্যাকাউন্ট মরা থাকলেও বট গ্রুপে থাকলে chat id বের হয় —
-    # staging যেন মরা অ্যাকাউন্টের ওপর না ঝুলে।
-    if not chat_id:
-        try:
-            _ch = await bot.get_chat(link)
-            chat_id = int(_ch.id)
-            if not title:
-                title = getattr(_ch, "title", "") or ""
-        except Exception as e:
-            logging.warning(f"[STAGING] bot get_chat failed for {link}: {e}")
     if chat_id:
         st["chat_id"] = chat_id
         if not title:
@@ -4280,7 +4138,7 @@ async def _staging_setup_task(link: str, bot):
     if not chat_id:
         await _notify_primary_owner(
             "⚠️ STAGING FAILED — could not resolve the staging link.\n"
-            "Check the link — the bot must be in the staging group.",
+            "Check the link and make sure at least one account is saved.",
             bot=bot,
         )
         return
@@ -4288,7 +4146,7 @@ async def _staging_setup_task(link: str, bot):
     _warn = ""
     if bot_member is False:
         _warn = ("\n⚠️ The bot is NOT in the staging group — add the bot "
-                 "there, or posts will be skipped (never copied).")
+                 "there, or posts will fall back to copies.")
     await _notify_primary_owner(
         f"⬩➤ STAGING READY — {_name}\n"
         f"👥 Accounts joined: {ok} ok, {fail} failed.{_warn}",
@@ -4316,8 +4174,8 @@ async def cmd_staging(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if arg.lower() in ("off", "clear", "remove"):
         save_staging({})
         await update.message.reply_text(
-            "⬩➤ Staging OFF — campaigns will only post true forwards. "
-            "Posts that can't be forwarded will be skipped, never copied."
+            "⬩➤ Staging OFF — campaigns will post as before "
+            "(direct forward, then exact send)."
         )
         return MAIN_MENU
 
@@ -5036,8 +4894,6 @@ async def main():
             MessageHandler(filters.Regex(_MENU_BUTTON_REGEX) & ~filters.COMMAND, menu_handler),
             # Forward-capture (conversation বন্ধ থাকলেও forward কাজ করে)।
             MessageHandler((filters.FORWARDED | filters.ATTACHMENT) & ~filters.COMMAND, ap_got_message),
-            # Direct Post: conversation বন্ধ থাকলেও admin শুধু লিখলেই পোস্ট যায়।
-            MessageHandler(filters.TEXT & ~filters.COMMAND, direct_post),
             *conv_callbacks,
         ],
         states={

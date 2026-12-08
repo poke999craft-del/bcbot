@@ -21,24 +21,12 @@ and auto-post to groups on timers.
   timer. If one account fails to post (dead session / kicked), the next
   account tries automatically instead of the post being lost. Campaigns
   persist in `campaigns.json` and resume after restart.
-- **Direct Post** — any owner/admin just TYPES a post to the bot and it
-  auto-forwards immediately to the groups of the active campaigns
-  (deduplicated) — no campaign, no picker, no group links, no interval.
-  The typed post is silently staged first, so it goes out as a true
-  forward (never a copy); if staging is not working, the post is NOT
-  sent at all. Needs at least one active campaign for the target
-  groups. Warning: any text an admin types to the bot now posts to
-  the groups — do not type random text to the bot.
 - **Staging relay `/staging`** — hidden owner-only command. Set a staging
   group once (`/staging <invite link>` in DM, or `/staging` inside the
   group); the bot forwards every message there first and the accounts
   true-forward from it, so Premium emojis and the "Forwarded from" header
-  survive — even for typed text. FORWARD-ONLY: a post is never copied —
-  if a true forward fails on every account, the post is skipped (retried
-  next interval) and the primary owner gets one "FORWARD FAILED" warning
-  DM per campaign run. The staging group id is resolved through the bot
-  itself, so it works even when the accounts are dead — the bot must be a
-  member of the staging group.
+  survive — even for typed text. If a post ever goes as a copy, the primary
+  owner gets one "COPY POST" warning DM per campaign run.
 - **2-group cap** — one account posts in at most 2 groups total.
 - **bcbot_config.json** — credentials in a separate file beside `bot.py`
   (see below); it is never part of the repo and survives updates.
