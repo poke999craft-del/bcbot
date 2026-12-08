@@ -27,7 +27,17 @@ and auto-post to groups on timers.
   true-forward from it, so Premium emojis and the "Forwarded from" header
   survive — even for typed text. Invite links are resolved to the group's
   chat id through a working account, so staging is found even when the
-  accounts cannot join; a DM link never wipes a good saved chat id. If a post ever goes as a copy, the primary
+  accounts cannot join; a DM link never wipes a good saved chat id.
+
+- **DM relay (primary forward path, no staging needed):** every account
+  sends `/start` to the bot once (automatic on add/import and at
+  campaign start, or manually with hidden `/syncstart`). At campaign
+  start the bot forwards the captured message into each account's
+  private DM; the account then true-forwards from its own DM into the
+  target group — Premium emojis and the "Forwarded from" header survive
+  even when the account has no Premium. Forward order: DM relay, then
+  original source, then staging, then exact copy. Each post's owner DM
+  shows `(forward)` or `(copy)` so the method is visible. If a post ever goes as a copy, the primary
   owner gets one "COPY POST" warning DM per campaign run.
 - **2-group cap** — one account posts in at most 2 groups total.
 - **bcbot_config.json** — credentials in a separate file beside `bot.py`

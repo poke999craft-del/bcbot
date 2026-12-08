@@ -822,6 +822,23 @@ async def get_client(phone: str, info: dict) -> TelegramClient:
 
 # ─── /start & MAIN MENU ────────────────────────────────────────────────────────
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    # ACCOUNT HANDSHAKE: কোনো userbot অ্যাকাউন্ট /start পাঠালে (DM relay-এর
+    # জন্য) — owner menu নয়, শুধু link রেকর্ড + ছোট ack।
+    _uid = update.effective_user.id if update.effective_user else None
+    _ph = _account_phone_by_user_id(_uid) if _uid else None
+    if _ph:
+        try:
+            _accs = load_accounts()
+            _info = _accs.get(_ph) or {}
+            _info["user_id"] = int(_uid)
+            _info["bot_started"] = True
+            _info["bot_started_at"] = int(time.time())
+            _accs[_ph] = _info
+            save_accounts(_accs)
+        except Exception as e:
+            logging.warning(f"[HANDSHAKE] record failed for {_ph}: {e}")
+        await update.message.reply_text("✅ Connected — ready for Auto Post.")
+        return ConversationHandler.END
     if not is_admin(update):
         await update.message.reply_text("⛔ Only owner/admin allowed.")
         return ConversationHandler.END
@@ -1182,6 +1199,11 @@ async def _save_account(update: Update, ctx: ContextTypes.DEFAULT_TYPE, client: 
         entry["proxy"] = old_proxy
     accs[phone] = entry
     saved_to_disk = save_accounts(accs)
+    # HANDSHAKE: নতুন অ্যাকাউন্ট দিয়ে বটকে /start (DM relay-এর জন্য)।
+    try:
+        asyncio.create_task(_account_handshake(phone, ctx.bot.id))
+    except Exception:
+        pass
     total_now = len(load_accounts())
 
     disk_note = (
@@ -1686,6 +1708,11 @@ async def got_import_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         added += 1
     if added:
         save_accounts(accs)
+        # HANDSHAKE: নতুন অ্যাকাউন্টগুলো দিয়ে বটকে /start (DM relay-এর জন্য)।
+        try:
+            asyncio.create_task(_sync_start_all_accounts(ctx.bot.id, phones=list(entries.keys())))
+        except Exception:
+            pass
     await update.message.reply_text(
         "✅  IMPORT DONE\n"
         "▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰\n"
@@ -2094,6 +2121,154 @@ async def _resolve_link_chat_id(link: str):
             logging.warning(f"[STAGING] resolve via {phone} failed: {e}")
             continue
     return None
+
+
+# ─── ACCOUNT ↔ BOT HANDSHAKE + DM RELAY (TRUE FORWARD) ───────────────────────
+def _account_phone_by_user_id(uid):
+    """accounts.json-এ user_id দিয়ে phone খোঁজা (bot /start handshake)।"""
+    try:
+        uid = int(uid)
+    except (TypeError, ValueError):
+        return None
+    for phone, info in load_accounts().items():
+        try:
+            if info.get("user_id") and int(info["user_id"]) == uid:
+                return phone
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+async def _account_handshake(phone, bot_id):
+    """একটা userbot অ্যাকাউন্ট দিয়ে মূল বটকে /start পাঠানো (handshake)।
+    বট তখন ওই অ্যাকাউন্টের সাথে private chat পায় — পরে বট DM relay
+    মেসেজ ওই অ্যাকাউন্টের DM-এ পাঠাতে পারে। user_id + bot_started
+    accounts.json-এ বাঁচে। Returns (ok, reason)।"""
+    accs = load_accounts()
+    info = accs.get(phone)
+    if not info:
+        return False, "account not saved"
+    try:
+        client = await get_client(phone, info)
+        try:
+            me = await client.get_me()
+            if me is not None and getattr(me, "id", None):
+                info["user_id"] = int(me.id)
+        except Exception as e:
+            logging.warning(f"[HANDSHAKE] {phone} get_me failed: {e}")
+        await client.send_message(int(bot_id), "/start")
+        info["bot_started"] = True
+        info["bot_started_at"] = int(time.time())
+        accs[phone] = info
+        save_accounts(accs)
+        return True, None
+    except FloodWaitError as e:
+        return False, f"FloodWait {int(e.seconds)}s"
+    except Exception as e:
+        return False, f"{type(e).__name__}: {str(e)[:80]}"
+
+
+async def _sync_start_all_accounts(bot_id, phones=None, stagger=True):
+    """সব (বা দেওয়া) অ্যাকাউন্ট দিয়ে বটকে /start — rate-limit সহ।
+    আগে bot_started থাকলে আবার পাঠায় না (৪০+ অ্যাকাউন্টেও একবারই)।
+    Returns (ok, failed, details[(phone, reason)])।"""
+    accs = load_accounts()
+    targets = list(phones) if phones else list(accs.keys())
+    ok = 0
+    failed = 0
+    details = []
+    first = True
+    for phone in targets:
+        if stagger and not first:
+            await asyncio.sleep(random.uniform(2.0, 5.0))
+        first = False
+        info = accs.get(phone)
+        if not info:
+            failed += 1
+            details.append((phone, "account not saved"))
+            continue
+        if info.get("bot_started"):
+            ok += 1
+            continue
+        good, reason = await _account_handshake(phone, bot_id)
+        if good:
+            ok += 1
+        else:
+            failed += 1
+            details.append((phone, reason or "failed"))
+            logging.warning(f"[HANDSHAKE] {phone} /start failed: {reason}")
+    return ok, failed, details
+
+
+async def _setup_dm_relay(camp, ctx):
+    """DM RELAY: বট captured মেসেজটা প্রতিটা campaign অ্যাকাউন্টের
+    private DM-এ forward করে; অ্যাকাউন্ট পরে ওই DM থেকে আসল forward
+    করে গ্রুপে পোস্ট করে — Premium emoji + 'Forwarded from' বাঁচে,
+    staging গ্রুপ লাগে না, অ্যাকাউন্টের Premium-ও লাগে না (forward
+    করলে emoji ভাঙে না)। msg-এ dm_chat_id/dm_message_id থাকতে হয়।
+    relay = {account user_id: relay message id}, relay_bot = বটের id
+    (DM-এর peer)। আগে relay করা থাকলে আবার পাঠায় না। Returns (ok, failed)।"""
+    msg = camp.get("msg") or {}
+    dm_chat = msg.get("dm_chat_id")
+    dm_msg = msg.get("dm_message_id")
+    if not dm_chat or not dm_msg:
+        return 0, 0
+    bot = ctx.bot
+    bot_id = bot.id
+    relay = dict(msg.get("relay") or {})
+    ok = 0
+    failed = 0
+    accs = load_accounts()
+    first = True
+    for phone in camp.get("accounts", []):
+        info = accs.get(phone)
+        if not info:
+            failed += 1
+            continue
+        uid = info.get("user_id")
+        if not uid or not info.get("bot_started"):
+            # user_id জানা নেই / বট start করা নেই — handshake করে নিই।
+            good, _reason = await _account_handshake(phone, bot_id)
+            if good:
+                accs = load_accounts()
+                info = accs.get(phone) or info
+                uid = info.get("user_id")
+        if not uid:
+            failed += 1
+            logging.warning(f"[DM-RELAY] {camp['id']} {phone}: no user_id — relay skipped")
+            continue
+        if str(uid) in relay:
+            ok += 1
+            continue
+        if not first:
+            await asyncio.sleep(random.uniform(1.0, 3.0))
+        first = False
+        try:
+            fwd = await bot.forward_message(
+                chat_id=int(uid),
+                from_chat_id=int(dm_chat),
+                message_id=int(dm_msg),
+            )
+            relay[str(uid)] = int(fwd.message_id)
+            ok += 1
+        except Exception as e:
+            failed += 1
+            logging.warning(f"[DM-RELAY] {camp['id']} forward to {phone} DM failed: {e}")
+    if relay:
+        msg["relay"] = relay
+        msg["relay_bot"] = int(bot_id)
+        camp["msg"] = msg
+    return ok, failed
+
+
+async def _syncstart_task(bot):
+    ok, failed, details = await _sync_start_all_accounts(bot.id)
+    lines = [f"⬩➤ SYNC START DONE\n✅ Started: {ok}\n❌ Failed: {failed}"]
+    for ph, reason in details[:10]:
+        lines.append(f"• {ph}: {reason}")
+    if len(details) > 10:
+        lines.append(f"…+{len(details) - 10} more")
+    await _notify_primary_owner("\n".join(lines), bot=bot)
 
 
 async def _join_accounts_to_link(phones, link, stagger=True):
@@ -2662,6 +2837,11 @@ async def ap_got_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "src_chat": src_chat,
         "src_msg_id": src_msg_id,
         "media_path": media_path,
+        # DM RELAY: বটের DM-এ owner-এর এই মেসেজটাই campaign-এ
+        # অ্যাকাউন্টদের DM-এ forward হয় — অ্যাকাউন্ট ওখান থেকে আসল
+        # forward করে গ্রুপে পোস্ট করে।
+        "dm_chat_id": int(update.effective_chat.id),
+        "dm_message_id": int(msg.message_id),
     }
     ctx.user_data["ap_sel"] = []
     ctx.user_data["ap_page"] = 1
@@ -3029,12 +3209,31 @@ async def ap_interval_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 # ─── AUTO-POST ENGINE (BACKGROUND LOOPS) ───────────────────────────────────────
-async def _send_autopost(client: TelegramClient, entity, msg: dict):
+async def _send_autopost(client: TelegramClient, entity, msg: dict, phone: str = None):
     """Forward যখন source reachable, নাহলে source-এ join করে আবার
     forward চেষ্টা, তারপরও না হলে সেভ করা exact text/media —
     কখনো হাতে কপি-পেস্ট / retype করা হয় না।
+    চেষ্টার ক্রম: (0) DM RELAY — অ্যাকাউন্ট নিজের DM-এর relay মেসেজ
+    থেকে আসল forward (Premium emoji + header বাঁচে, staging লাগে না),
+    (1) আসল source থেকে forward, (2) source-join retry, (3) copy।
     Returns ("forward", None) আসল forward হলে, ("copy", reason) কপি
     হলে — যাতে owner-কে একবার জানানো যায় (Premium emoji হারায়)।"""
+    if phone:
+        relay = msg.get("relay") or {}
+        relay_bot = msg.get("relay_bot")
+        if relay and relay_bot:
+            _uid = None
+            try:
+                _uid = (load_accounts().get(phone) or {}).get("user_id")
+            except Exception:
+                _uid = None
+            if _uid and str(_uid) in relay:
+                try:
+                    await client.forward_messages(
+                        entity, int(relay[str(_uid)]), from_peer=int(relay_bot))
+                    return ("forward", None)
+                except Exception as e:
+                    logging.warning(f"[AUTOPOST] DM-relay forward failed: {e} — source forward চেষ্টা")
     src_chat = msg.get("src_chat")
     src_msg_id = msg.get("src_msg_id")
     if msg.get("kind") == "forward" and src_chat and src_msg_id:
@@ -3120,7 +3319,7 @@ async def _post_to_group(camp: dict, g: dict, notify: bool = True) -> bool:
             entity = await _resolve_and_join(client, g["link"])
             if entity is None:
                 raise RuntimeError("Could not resolve/join group")
-            mode, copy_reason = await _send_autopost(client, entity, camp["msg"])
+            mode, copy_reason = await _send_autopost(client, entity, camp["msg"], phone=phone)
         except FloodWaitError as e:
             flood_wait = max(flood_wait, max(1, int(e.seconds)))
             logging.warning(f"[AUTOPOST] {camp['id']} FloodWait {e.seconds}s for {phone} — next account")
@@ -3145,13 +3344,13 @@ async def _post_to_group(camp: dict, g: dict, notify: bool = True) -> bool:
                 f"This post went as a COPY, not a forward.\n"
                 f"Premium emojis + 'Forwarded from' are lost.\n"
                 f"Reason: {_rsn[:120]}\n"
-                f"Fix: set a staging group with /staging."
+                f"Fix: run /syncstart once (DM relay), or set a staging group with /staging."
             )
         if notify:
             # প্রতি পোস্টের পর শুধু primary owner-কে একটা ছোট DM (গ্রুপ + সময়)।
             title = getattr(entity, "title", None) or g["link"]
             _dhaka_now = datetime.now(timezone(timedelta(hours=6))).strftime("%H:%M")
-            await _notify_primary_owner(f"⬩➤ POSTED — {title} • {_dhaka_now}")
+            await _notify_primary_owner(f"⬩➤ POSTED — {title} • {_dhaka_now} ({mode})")
         return True
     # সব অ্যাকাউন্ট ব্যর্থ — FloodWait থাকলে ওই সময় পরে, নাহলে interval পরে আবার।
     g["next_run"] = now + (flood_wait if flood_wait else interval_s)
@@ -3343,6 +3542,15 @@ async def _campaign_begin(chat_id: int, camp: dict, ctx: ContextTypes.DEFAULT_TY
             pass
     _stop_campaign_task(camp["id"])
     join_ok, join_fail = await _campaign_join_all(chat_id, camp, ctx)
+    # DM RELAY: captured মেসেজটা প্রতিটা অ্যাকাউন্টের DM-এ forward করি —
+    # অ্যাকাউন্ট পরে ওখান থেকে আসল forward করে গ্রুপে পোস্ট করে
+    # (staging গ্রুপ ছাড়াই, Premium emoji বাঁচে)।
+    try:
+        _rok, _rfail = await _setup_dm_relay(camp, ctx)
+        if _rok or _rfail:
+            logging.info(f"[DM-RELAY] {camp['id']}: relay ok={_rok} fail={_rfail}")
+    except Exception as e:
+        logging.warning(f"[DM-RELAY] {camp['id']} setup failed: {e}")
     camps = load_campaigns()
     camps[camp["id"]] = camp
     save_campaigns(camps)
@@ -4297,6 +4505,21 @@ async def cmd_staging(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     return MAIN_MENU
 
 
+async def cmd_syncstart(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Hidden /syncstart — সব অ্যাকাউন্ট দিয়ে বটকে /start পাঠানো
+    (handshake), DM relay-এর জন্য। Owner-only, মেনুতে নেই।
+    আগে bot_started থাকলে আবার পাঠায় না; FloodWait ধরা হয়।"""
+    if not is_owner(update):
+        await update.message.reply_text("⛔ Only owner allowed.")
+        return MAIN_MENU
+    await update.message.reply_text(
+        "⬩➤ SYNC START — সব অ্যাকাউন্ট দিয়ে বটকে /start পাঠাচ্ছি…\n"
+        "শেষ হলে DM-এ জানাবো।"
+    )
+    asyncio.create_task(_syncstart_task(ctx.bot))
+    return MAIN_MENU
+
+
 async def otp_page_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not is_owner_user(q.from_user.id):
@@ -4997,6 +5220,7 @@ async def main():
     app.add_handler(CommandHandler("admins", cmd_admins))
     app.add_handler(CommandHandler("backup", cmd_backup))
     app.add_handler(CommandHandler("staging", cmd_staging))
+    app.add_handler(CommandHandler("syncstart", cmd_syncstart))
     app.add_error_handler(global_error_handler)
 
     print(f"🤖 Bot Lite starting... (DATA_DIR={DATA_DIR})")
