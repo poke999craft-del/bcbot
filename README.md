@@ -25,8 +25,12 @@ and auto-post to groups on timers.
   group once (`/staging <invite link>` in DM, or `/staging` inside the
   group); the bot forwards every message there first and the accounts
   true-forward from it, so Premium emojis and the "Forwarded from" header
-  survive — even for typed text. If a post ever goes as a copy, the primary
-  owner gets one "COPY POST" warning DM per campaign run.
+  survive — even for typed text. FORWARD-ONLY: a post is never copied —
+  if a true forward fails on every account, the post is skipped (retried
+  next interval) and the primary owner gets one "FORWARD FAILED" warning
+  DM per campaign run. The staging group id is resolved through the bot
+  itself, so it works even when the accounts are dead — the bot must be a
+  member of the staging group.
 - **2-group cap** — one account posts in at most 2 groups total.
 - **bcbot_config.json** — credentials in a separate file beside `bot.py`
   (see below); it is never part of the repo and survives updates.
