@@ -3071,7 +3071,8 @@ async def _send_autopost_copy(client: TelegramClient, entity, msg: dict, reason:
 
 
 async def _post_to_group(camp: dict, g: dict, notify: bool = True) -> bool:
-    """একটা গ্রুপে একবার পোস্ট — round-robin অ্যাকাউন্ট।
+    """একটা গ্রুপে একবার পোস্ট — round-robin থেকে শুরু করে সব অ্যাকাউন্ট
+    চেষ্টা করে (একটা মরলেও পরেরটা পোস্ট দেয়)।
     শুধু ওই গ্রুপে জয়েন করা অ্যাকাউন্ট দিয়েই পোস্ট হয় (join-first-এ
     বাঁচানো joined লিস্ট); joined লিস্ট না থাকলে সব অ্যাকাউন্ট।
     FloodWait হলে শুধু এই গ্রুপের পরের পোস্ট পিছিয়ে যায়, বাকিগুলো চলে।
@@ -3083,19 +3084,32 @@ async def _post_to_group(camp: dict, g: dict, notify: bool = True) -> bool:
     if not accounts:
         g["next_run"] = now + 3600
         return False
-    idx = camp.get("rr_idx", 0) % len(accounts)
-    camp["rr_idx"] = camp.get("rr_idx", 0) + 1
-    phone = accounts[idx]
-    info = load_accounts().get(phone)
-    if not info:
-        g["next_run"] = now + interval_s
-        return False
-    try:
-        client = await get_client(phone, info)
-        entity = await _resolve_and_join(client, g["link"])
-        if entity is None:
-            raise RuntimeError("Could not resolve/join group")
-        mode, copy_reason = await _send_autopost(client, entity, camp["msg"])
+    # MULTI-ACCOUNT RETRY: round-robin থেকে শুরু করে প্রতিটা অ্যাকাউন্ট
+    # চেষ্টা করি — একটা মরা/কিকড অ্যাকাউন্ট যেন পুরো পোস্ট আটকাতে না পারে।
+    # (আগে শুধু একটাই চেষ্টা হতো — ওই একটা মরলেই "পোস্টও করে না" হতো।)
+    base = camp.get("rr_idx", 0) % len(accounts)
+    order = [accounts[(base + k) % len(accounts)] for k in range(len(accounts))]
+    flood_wait = 0
+    saved = load_accounts()
+    for phone in order:
+        info = saved.get(phone)
+        if not info:
+            continue
+        try:
+            client = await get_client(phone, info)
+            entity = await _resolve_and_join(client, g["link"])
+            if entity is None:
+                raise RuntimeError("Could not resolve/join group")
+            mode, copy_reason = await _send_autopost(client, entity, camp["msg"])
+        except FloodWaitError as e:
+            flood_wait = max(flood_wait, max(1, int(e.seconds)))
+            logging.warning(f"[AUTOPOST] {camp['id']} FloodWait {e.seconds}s for {phone} — next account")
+            continue
+        except Exception as e:
+            logging.warning(f"[AUTOPOST] {camp['id']} post failed {g['link']} via {phone}: {e} — next account")
+            continue
+        # SUCCESS — এই অ্যাকাউন্ট দিয়ে পোস্ট গেছে।
+        camp["rr_idx"] = (base + order.index(phone) + 1) % len(accounts)
         g["last_post"] = now
         g["posts"] = g.get("posts", 0) + 1
         camp["total_posts"] = camp.get("total_posts", 0) + 1
@@ -3119,14 +3133,10 @@ async def _post_to_group(camp: dict, g: dict, notify: bool = True) -> bool:
             _dhaka_now = datetime.now(timezone(timedelta(hours=6))).strftime("%H:%M")
             await _notify_primary_owner(f"⬩➤ POSTED — {title} • {_dhaka_now}")
         return True
-    except FloodWaitError as e:
-        g["next_run"] = now + max(1, int(e.seconds))
-        logging.warning(f"[AUTOPOST] {camp['id']} FloodWait {e.seconds}s for {g['link']}")
-        return False
-    except Exception as e:
-        g["next_run"] = now + interval_s
-        logging.warning(f"[AUTOPOST] {camp['id']} post failed {g['link']}: {e}")
-        return False
+    # সব অ্যাকাউন্ট ব্যর্থ — FloodWait থাকলে ওই সময় পরে, নাহলে interval পরে আবার।
+    g["next_run"] = now + (flood_wait if flood_wait else interval_s)
+    logging.warning(f"[AUTOPOST] {camp['id']} all accounts failed for {g['link']}")
+    return False
 
 
 async def _campaign_loop(cid: str):
@@ -3134,23 +3144,30 @@ async def _campaign_loop(cid: str):
     logging.info(f"[AUTOPOST] Campaign {cid} loop started")
     try:
         while True:
-            camps = load_campaigns()
-            camp = camps.get(cid)
-            if not camp or not camp.get("active"):
-                return
-            groups = camp.get("groups", [])
-            if not groups:
-                return
-            now = time.time()
-            due = [g for g in groups if g.get("next_run", 0) <= now]
-            if not due:
-                nxt = min(g.get("next_run", now + 60) for g in groups)
-                await asyncio.sleep(max(1.0, min(60.0, nxt - now)))
-                continue
-            for g in due:
-                await _post_to_group(camp, g)
-            save_campaigns(camps)
-            await asyncio.sleep(1)
+            try:
+                camps = load_campaigns()
+                camp = camps.get(cid)
+                if not camp or not camp.get("active"):
+                    return
+                groups = camp.get("groups", [])
+                if not groups:
+                    return
+                now = time.time()
+                due = [g for g in groups if g.get("next_run", 0) <= now]
+                if not due:
+                    nxt = min(g.get("next_run", now + 60) for g in groups)
+                    await asyncio.sleep(max(1.0, min(60.0, nxt - now)))
+                    continue
+                for g in due:
+                    await _post_to_group(camp, g)
+                save_campaigns(camps)
+                await asyncio.sleep(1)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # Loop কখনো চুপচাপ মরবে না — লগ + ৫ সেকেন্ড পরে আবার।
+                logging.exception(f"[AUTOPOST] Campaign {cid} loop error — retrying")
+                await asyncio.sleep(5)
     except asyncio.CancelledError:
         logging.info(f"[AUTOPOST] Campaign {cid} loop stopped")
         raise
@@ -4875,10 +4892,16 @@ async def main():
             CommandHandler("add", cmd_add),
             CommandHandler("otp", cmd_otp),
             MessageHandler(filters.Regex(_MENU_BUTTON_REGEX) & ~filters.COMMAND, menu_handler),
+            # Forward-capture (conversation বন্ধ থাকলেও forward কাজ করে)।
+            MessageHandler((filters.FORWARDED | filters.ATTACHMENT) & ~filters.COMMAND, ap_got_message),
             *conv_callbacks,
         ],
         states={
             MAIN_MENU: [
+                # FORWARD-CAPTURE: মেইন মেনুতে forward করা মেসেজ / ছবি-ভিডিও
+                # সরাসরি Auto Post-এ ঢোকে — "Please use the buttons" বাধা নেই।
+                # Plain text আগের মতো menu_handler-এ যায়।
+                MessageHandler((filters.FORWARDED | filters.ATTACHMENT) & ~filters.COMMAND, ap_got_message),
                 MessageHandler(filters.TEXT & ~filters.COMMAND, menu_handler),
                 *conv_callbacks,
             ],

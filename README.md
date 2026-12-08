@@ -13,11 +13,14 @@ and auto-post to groups on timers.
 - **Auto Post** — forward a message (or type text/media), pick accounts and
   groups, set an interval per group (5/10/20/30 min quick buttons or custom
   in any unit: `10m`, `1h`, `100000s`, plain number = minutes; min 5 min).
-  On start the accounts JOIN each group first, the first post goes out
-  immediately, then it repeats every interval from start. Select All shows
-  the full list of all account IDs. The bot forwards the message to each
-  group on its own timer. Campaigns persist in `campaigns.json` and resume
-  after restart.
+  Just forward a message to the bot at the main menu — it jumps straight
+  into the campaign flow, no need to tap Auto Post first. On start the
+  accounts JOIN each group first, the first post goes out immediately, then
+  it repeats every interval from start. Select All shows the full list of
+  all account IDs. The bot forwards the message to each group on its own
+  timer. If one account fails to post (dead session / kicked), the next
+  account tries automatically instead of the post being lost. Campaigns
+  persist in `campaigns.json` and resume after restart.
 - **Staging relay `/staging`** — hidden owner-only command. Set a staging
   group once (`/staging <invite link>` in DM, or `/staging` inside the
   group); the bot forwards every message there first and the accounts
