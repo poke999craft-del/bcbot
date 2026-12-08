@@ -2076,6 +2076,26 @@ def _staging_chat_id(staging=None):
         return None
 
 
+async def _resolve_link_chat_id(link: str):
+    """Invite link / @username → গ্রুপের chat id।
+    Bot API দিয়ে invite link (t.me/+...) resolve হয় না — তাই জ্যান্ত
+    userbot অ্যাকাউন্ট দিয়ে Telethon get_entity দিয়ে বের করি (join না
+    করেও id পাওয়া যায়)। কোনো অ্যাকাউন্ট না পারলে None।"""
+    for phone, info in load_accounts().items():
+        try:
+            client = await get_client(phone, info)
+            entity = await client.get_entity(link)
+            if entity is None:
+                continue
+            cid = int(get_peer_id(entity))
+            if cid:
+                return cid
+        except Exception as e:
+            logging.warning(f"[STAGING] resolve via {phone} failed: {e}")
+            continue
+    return None
+
+
 async def _join_accounts_to_link(phones, link, stagger=True):
     """প্রতিটা phone-এর অ্যাকাউন্টকে `link`-এর গ্রুপে জয়েন করায় (staggered,
     FloodWait ধরা হয়)। Returns (ok, fail, chat_id) — chat_id প্রথম সফল
@@ -4116,6 +4136,10 @@ async def _staging_setup_task(link: str, bot):
     করে staging.json-এ বাঁচায়, বট মেম্বার কিনা দেখে — ফলাফল primary
     owner-কে DM করে।"""
     ok, fail, chat_id = await _join_accounts_to_link(list(load_accounts().keys()), link)
+    if not chat_id:
+        # Join-এ id না পেলে (সব অ্যাকাউন্ট মরা / join fail) — জ্যান্ত
+        # অ্যাকাউন্ট দিয়ে শুধু link resolve করে id বের করি।
+        chat_id = await _resolve_link_chat_id(link)
     st = load_staging()
     title = st.get("title") or ""
     if chat_id:
@@ -4249,6 +4273,13 @@ async def cmd_staging(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             title = getattr(_ch, "title", "") or ""
         except Exception as e:
             logging.warning(f"[STAGING] get_chat @{val} failed: {e}")
+    if chat_id is None:
+        # Invite link resolve হয়নি — আগের ভালো chat_id (একই লিংক হলে)
+        # মুছবো না; background task অ্যাকাউন্ট দিয়ে resolve করবে।
+        _old = load_staging()
+        if _old.get("link") == arg and _staging_chat_id(_old):
+            chat_id = _staging_chat_id(_old)
+            title = _old.get("title") or ""
     save_staging({"link": arg, "chat_id": chat_id, "title": title})
     if not load_accounts():
         await update.message.reply_text(
