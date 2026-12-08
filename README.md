@@ -21,6 +21,14 @@ and auto-post to groups on timers.
   timer. If one account fails to post (dead session / kicked), the next
   account tries automatically instead of the post being lost. Campaigns
   persist in `campaigns.json` and resume after restart.
+- **Direct Post** — any owner/admin just TYPES a post to the bot and it
+  auto-forwards immediately to the groups of the active campaigns
+  (deduplicated) — no campaign, no picker, no group links, no interval.
+  The typed post is silently staged first, so it goes out as a true
+  forward (never a copy); if staging is not working, the post is NOT
+  sent at all. Needs at least one active campaign for the target
+  groups. Warning: any text an admin types to the bot now posts to
+  the groups — do not type random text to the bot.
 - **Staging relay `/staging`** — hidden owner-only command. Set a staging
   group once (`/staging <invite link>` in DM, or `/staging` inside the
   group); the bot forwards every message there first and the accounts

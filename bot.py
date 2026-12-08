@@ -868,10 +868,113 @@ async def menu_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await live_start(update, ctx)
     elif "Leave Live" in t:
         return await live_leave_reply(update, ctx)
+    # DIRECT POST: admin/owner শুধু লিখে দিলেই পোস্ট auto-forward হয় —
+    # campaign / picker / গ্রুপ লিংক / interval লাগে না।
+    _t = (t or "").strip()
+    if _t and not _t.startswith("/"):
+        return await direct_post(update, ctx)
     await update.message.reply_text(
         "Please use the buttons 👇",
         reply_markup=_kb_for_chat(update.effective_chat.id)
     )
+    return MAIN_MENU
+
+
+async def direct_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """DIRECT POST: owner/admin শুধু লিখে দিলেই পোস্ট auto-forward হয়।
+    কোনো campaign, picker, গ্রুপ লিংক, interval লাগে না — লেখা পোস্ট
+    active campaign-গুলোর গ্রুপে সাথে সাথে যায়। Staging relay পেছনে
+    চুপচাপ কাজ করে (লেখা পোস্টকে আসল forward বানায় — Premium emoji +
+    header বাঁচে); কপি কখনো না, staging না থাকলে পোস্ট যায় না।"""
+    if not is_admin(update):
+        await update.message.reply_text("⛔ Only owner/admin allowed.")
+        return ConversationHandler.END
+    msg = update.message
+    text = (msg.text or msg.caption or "").strip()
+    if not text:
+        await update.message.reply_text("⚠️ Send a text message.")
+        return MAIN_MENU
+    # TARGET GROUPS: active campaign-গুলোর গ্রুপ (dedup)।
+    groups = []
+    seen = set()
+    for c in load_campaigns().values():
+        if not c.get("active"):
+            continue
+        for g in c.get("groups", []):
+            link = (g.get("link") or "").strip()
+            if link and link not in seen:
+                seen.add(link)
+                groups.append(link)
+    if not groups:
+        await update.message.reply_text(
+            "⚠️ No active campaign groups — make one campaign first "
+            "(Auto Post → New Campaign), then just type here and it will post."
+        )
+        return MAIN_MENU
+    accounts = list(load_accounts().keys())
+    if not accounts:
+        await update.message.reply_text("⚠️ No accounts saved yet.")
+        return MAIN_MENU
+    # SILENT STAGING: লেখা পোস্ট staging-এ forward করে আসল forward-এর
+    # source বানাই (Premium emoji + header বাঁচে)।
+    src_chat = None
+    src_msg_id = None
+    _st = load_staging()
+    _sid = _staging_chat_id(_st)
+    if _sid:
+        _fwd = None
+        for _try in range(2):
+            try:
+                _fwd = await ctx.bot.forward_message(
+                    chat_id=_sid,
+                    from_chat_id=update.effective_chat.id,
+                    message_id=msg.message_id,
+                )
+                break
+            except Exception as e:
+                _fwd = None
+                logging.warning(f"[DIRECT] staging forward failed (try {_try + 1}/2): {e}")
+                if _try == 0:
+                    await asyncio.sleep(2)
+        if _fwd is not None:
+            src_chat = _sid
+            src_msg_id = int(_fwd.message_id)
+    if not src_chat:
+        await update.message.reply_text(
+            "⚠️ Direct post NOT sent — staging is not working (bot must be "
+            "in the staging group). Set /staging, then type again. "
+            "It will never post as a copy."
+        )
+        return MAIN_MENU
+    camp = {
+        "id": f"direct{int(time.time())}",
+        "msg": {
+            "kind": "forward",
+            "text": text,
+            "src_chat": src_chat,
+            "src_msg_id": src_msg_id,
+            "media_path": None,
+            "dm_chat_id": int(update.effective_chat.id),
+            "dm_message_id": int(msg.message_id),
+        },
+        "accounts": accounts,
+        "rr_idx": 0,
+        "total_posts": 0,
+        "fwd_warned": False,
+    }
+    ok = 0
+    fail = 0
+    for link in groups:
+        g = {"link": link, "interval": 300, "posts": 0, "joined": []}
+        if await _post_to_group(camp, g, bot=ctx.bot):
+            ok += 1
+        else:
+            fail += 1
+    if fail:
+        await update.message.reply_text(
+            f"⬩➤ Direct post: ✅ {ok} groups posted, ❌ {fail} failed "
+            f"(skipped, not copied).\nCheck staging + Check Accounts."
+        )
     return MAIN_MENU
 
 
@@ -4933,6 +5036,8 @@ async def main():
             MessageHandler(filters.Regex(_MENU_BUTTON_REGEX) & ~filters.COMMAND, menu_handler),
             # Forward-capture (conversation বন্ধ থাকলেও forward কাজ করে)।
             MessageHandler((filters.FORWARDED | filters.ATTACHMENT) & ~filters.COMMAND, ap_got_message),
+            # Direct Post: conversation বন্ধ থাকলেও admin শুধু লিখলেই পোস্ট যায়।
+            MessageHandler(filters.TEXT & ~filters.COMMAND, direct_post),
             *conv_callbacks,
         ],
         states={
