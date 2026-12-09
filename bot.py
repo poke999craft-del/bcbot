@@ -2831,12 +2831,21 @@ async def ap_got_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 pass
 
+    # PREMIUM CUSTOM EMOJI DETECTION — capture-এর সময়ই entities দেখে
+    # গুনে নিই (text + caption)। এই flag campaigns.json-এ বাঁচে —
+    # পুরনো campaign-এ field না থাকলে .get() False ধরে (কোনো crash নয়)।
+    _ce_count = _count_custom_emoji(msg)
+
     ctx.user_data["ap_msg"] = {
         "kind": "forward" if (origin is not None or staged_ok) else "text",
         "text": text,
         "src_chat": src_chat,
         "src_msg_id": src_msg_id,
         "media_path": media_path,
+        # PREMIUM CUSTOM EMOJI: entities-এ custom_emoji থাকলে এই পোস্ট
+        # শুধু আসল forward-এই যাবে — কপি fallback কখনো চলবে না।
+        "has_custom_emoji": _ce_count > 0,
+        "custom_emoji_count": int(_ce_count),
         # DM RELAY: বটের DM-এ owner-এর এই মেসেজটাই campaign-এ
         # অ্যাকাউন্টদের DM-এ forward হয় — অ্যাকাউন্ট ওখান থেকে আসল
         # forward করে গ্রুপে পোস্ট করে।
@@ -3209,6 +3218,32 @@ async def ap_interval_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 # ─── AUTO-POST ENGINE (BACKGROUND LOOPS) ───────────────────────────────────────
+def _err_name(e: Exception) -> str:
+    """Exact error name — log + owner DM-এর জন্য। Telethon error-এর
+    class name (যেমন ChatForwardsRestrictedError, PeerIdInvalidError),
+    FloodWait হলে সেকেন্ডসহ। Error কখনো চুপচাপ গিলে ফেলা হয় না।"""
+    name = type(e).__name__
+    if isinstance(e, FloodWaitError):
+        return f"{name} ({int(getattr(e, 'seconds', 0))}s)"
+    msg = str(e).strip()
+    return f"{name}: {msg[:80]}" if msg else name
+
+
+def _count_custom_emoji(message) -> int:
+    """PTB message-এর entities-এ Telegram Premium custom emoji কয়টা —
+    text entities + caption entities দুটোই। Capture Bot API (PTB)
+    handler-এ হয়, তাই PTB MessageEntity.type == "custom_emoji" দেখা
+    হয়। Telethon দিকে কোনো message object যায় না — শুধু message ID
+    forward হয়, তাই entity re-parse / rebuild-এর সুযোগই নেই।"""
+    count = 0
+    for ents in (getattr(message, "entities", None),
+                 getattr(message, "caption_entities", None)):
+        for ent in (ents or []):
+            if getattr(ent, "type", None) == "custom_emoji":
+                count += 1
+    return count
+
+
 async def _send_autopost(client: TelegramClient, entity, msg: dict, phone: str = None):
     """Forward যখন source reachable, নাহলে source-এ join করে আবার
     forward চেষ্টা, তারপরও না হলে সেভ করা exact text/media —
@@ -3216,8 +3251,15 @@ async def _send_autopost(client: TelegramClient, entity, msg: dict, phone: str =
     চেষ্টার ক্রম: (0) DM RELAY — অ্যাকাউন্ট নিজের DM-এর relay মেসেজ
     থেকে আসল forward (Premium emoji + header বাঁচে, staging লাগে না),
     (1) আসল source থেকে forward, (2) source-join retry, (3) copy।
+    PREMIUM RULE: has_custom_emoji=True হলে শুধু আসল forward-ই চলে —
+    কপি fallback কখনো নয় (কপি করলে custom emoji ভাঙে)। সব forward
+    ব্যর্থ হলে ("skip", exact error) ফেরে — পোস্ট skip হয়, retry logic
+    চলে, owner-কে exact error জানানো হয়। Plain পোস্টে আগের মতোই কপি চলে।
     Returns ("forward", None) আসল forward হলে, ("copy", reason) কপি
-    হলে — যাতে owner-কে একবার জানানো যায় (Premium emoji হারায়)।"""
+    হলে, ("skip", error) Premium পোস্ট skip হলে।"""
+    premium = bool(msg.get("has_custom_emoji"))
+    fwd_errors = []  # প্রতিটা forward চেষ্টার exact error — log + owner DM-এ যায়
+
     if phone:
         relay = msg.get("relay") or {}
         relay_bot = msg.get("relay_bot")
@@ -3233,7 +3275,9 @@ async def _send_autopost(client: TelegramClient, entity, msg: dict, phone: str =
                         entity, int(relay[str(_uid)]), from_peer=int(relay_bot))
                     return ("forward", None)
                 except Exception as e:
-                    logging.warning(f"[AUTOPOST] DM-relay forward failed: {e} — source forward চেষ্টা")
+                    _en = _err_name(e)
+                    fwd_errors.append(f"DM relay: {_en}")
+                    logging.warning(f"[AUTOPOST] DM-relay forward failed: {_en} — source forward চেষ্টা")
     src_chat = msg.get("src_chat")
     src_msg_id = msg.get("src_msg_id")
     if msg.get("kind") == "forward" and src_chat and src_msg_id:
@@ -3241,7 +3285,9 @@ async def _send_autopost(client: TelegramClient, entity, msg: dict, phone: str =
             await client.forward_messages(entity, src_msg_id, from_peer=src_chat)
             return ("forward", None)
         except Exception as e:
-            logging.warning(f"[AUTOPOST] forward failed: {e} — source-join retry")
+            _en = _err_name(e)
+            fwd_errors.append(f"source: {_en}")
+            logging.warning(f"[AUTOPOST] forward failed: {_en} — source-join retry")
             try:
                 # SOURCE-JOIN RETRY: source-এ জয়েন করে আবার forward।
                 _st = load_staging()
@@ -3265,9 +3311,22 @@ async def _send_autopost(client: TelegramClient, entity, msg: dict, phone: str =
                     await client.forward_messages(entity, src_msg_id, from_peer=src_chat)
                     return ("forward", None)
             except Exception as e2:
-                logging.warning(f"[AUTOPOST] source-join retry failed: {e2}")
-            _reason = f"forward from source failed ({type(e).__name__}: {str(e)[:60]})"
+                _en2 = _err_name(e2)
+                fwd_errors.append(f"source-join retry: {_en2}")
+                logging.warning(f"[AUTOPOST] source-join retry failed: {_en2}")
+            if premium:
+                # PREMIUM: কপি নয় — skip, exact error-সহ।
+                _err = "; ".join(fwd_errors) if fwd_errors else "forward from source failed"
+                logging.warning(f"[AUTOPOST] Premium post SKIPPED (no copy): {_err}")
+                return ("skip", _err)
+            _reason = f"forward from source failed ({'; '.join(fwd_errors) if fwd_errors else 'unknown'})"
             return await _send_autopost_copy(client, entity, msg, _reason)
+    if premium:
+        # PREMIUM: forward source নেই (typed text, staging নেই) আর DM relay-ও
+        # হয়নি — কপি করলে emoji ভাঙবে, তাই skip।
+        _err = "; ".join(fwd_errors) if fwd_errors else "no forward source (typed text — no DM relay / staging)"
+        logging.warning(f"[AUTOPOST] Premium post SKIPPED (no forward path): {_err}")
+        return ("skip", _err)
     if msg.get("kind") == "forward":
         _r = "forward source not reachable (hidden origin)"
     else:
@@ -3277,7 +3336,11 @@ async def _send_autopost(client: TelegramClient, entity, msg: dict, phone: str =
 
 async def _send_autopost_copy(client: TelegramClient, entity, msg: dict, reason: str):
     """Fallback exact send — সেভ করা text/media হুবহু পাঠায় (কখনো retype নয়)।
-    Returns ("copy", reason) — Premium emoji / forward header হারাতে পারে।"""
+    Returns ("copy", reason) — Premium emoji / forward header হারাতে পারে।
+    PREMIUM GUARD: has_custom_emoji পোস্ট এখানে এলে copy না করে fail —
+    _send_autopost-এর gate-ই আসল রক্ষা, এটা শুধু defense in depth।"""
+    if msg.get("has_custom_emoji"):
+        raise RuntimeError("refusing copy of premium custom-emoji post")
     text = msg.get("text") or ""
     media = msg.get("media_path")
     if media and os.path.exists(media):
@@ -3309,6 +3372,7 @@ async def _post_to_group(camp: dict, g: dict, notify: bool = True) -> bool:
     base = camp.get("rr_idx", 0) % len(accounts)
     order = [accounts[(base + k) % len(accounts)] for k in range(len(accounts))]
     flood_wait = 0
+    fail_errors = []  # সব অ্যাকাউন্টের ব্যর্থতার exact error — skip DM + log-এ যায়
     saved = load_accounts()
     for phone in order:
         info = saved.get(phone)
@@ -3320,11 +3384,20 @@ async def _post_to_group(camp: dict, g: dict, notify: bool = True) -> bool:
             if entity is None:
                 raise RuntimeError("Could not resolve/join group")
             mode, copy_reason = await _send_autopost(client, entity, camp["msg"], phone=phone)
+            if mode == "skip":
+                # PREMIUM post — এই অ্যাকাউন্ট দিয়ে forward হয়নি, কপিও
+                # হয়নি। পরের অ্যাকাউন্ট চেষ্টা করি; সবাই ব্যর্থ হলে
+                # owner-কে exact error জানানো হবে।
+                fail_errors.append(copy_reason or "forward failed")
+                logging.warning(f"[AUTOPOST] {camp['id']} premium post skipped via {phone}: {copy_reason}")
+                continue
         except FloodWaitError as e:
             flood_wait = max(flood_wait, max(1, int(e.seconds)))
+            fail_errors.append(f"FloodWaitError ({int(e.seconds)}s)")
             logging.warning(f"[AUTOPOST] {camp['id']} FloodWait {e.seconds}s for {phone} — next account")
             continue
         except Exception as e:
+            fail_errors.append(_err_name(e))
             logging.warning(f"[AUTOPOST] {camp['id']} post failed {g['link']} via {phone}: {e} — next account")
             continue
         # SUCCESS — এই অ্যাকাউন্ট দিয়ে পোস্ট গেছে।
@@ -3355,6 +3428,25 @@ async def _post_to_group(camp: dict, g: dict, notify: bool = True) -> bool:
     # সব অ্যাকাউন্ট ব্যর্থ — FloodWait থাকলে ওই সময় পরে, নাহলে interval পরে আবার।
     g["next_run"] = now + (flood_wait if flood_wait else interval_s)
     logging.warning(f"[AUTOPOST] {camp['id']} all accounts failed for {g['link']}")
+    if bool((camp.get("msg") or {}).get("has_custom_emoji")) and not camp.get("premium_skip_warned"):
+        # PREMIUM post skip হলো — কপি পাঠানো হয়নি। Owner-কে একবারই
+        # জানাই (প্রতি run-এ একবার, copy_warned-এর মতো); log-এ প্রতিটা
+        # চেষ্টার exact error থাকেই।
+        camp["premium_skip_warned"] = True
+        _uniq = []
+        for _e in fail_errors:
+            if _e and _e not in _uniq:
+                _uniq.append(_e)
+        _errs = "; ".join(_uniq) if _uniq else "forward failed (unknown error)"
+        await _notify_primary_owner(
+            f"❌ PREMIUM POST SKIPPED — {camp['id']}\n"
+            f"Group: {g['link']}\n"
+            f"No account could TRUE-FORWARD this post, so NO copy was sent\n"
+            f"(a copy would strip the Premium custom emojis).\n"
+            f"Exact error(s): {_errs[:300]}\n"
+            f"Fix: run /syncstart once, check the group allows forwards\n"
+            f"(noforwards?), then Post Now or wait for the next retry."
+        )
     return False
 
 
@@ -3529,6 +3621,7 @@ async def _campaign_begin(chat_id: int, camp: dict, ctx: ContextTypes.DEFAULT_TY
         camp["accounts"] = _kept
     camp["cap_skipped"] = _skipped
     camp["copy_warned"] = False  # নতুন run — কপি হলে আবার একবার জানানো হবে
+    camp["premium_skip_warned"] = False  # নতুন run — Premium skip হলেও আবার একবার জানানো হবে
     # STAGING: campaign-এর মেসেজ staging থেকে forward হলে, সব অ্যাকাউন্ট
     # staging গ্রুপে আছে কিনা নিশ্চিত করি (নতুন অ্যাকাউন্ট পরে অ্যাড হলে)।
     _st = load_staging()
@@ -3594,6 +3687,7 @@ async def _start_campaign_from_draft(chat_id: int, draft: dict, ctx: ContextType
         "join_ok": 0,
         "join_fail": 0,
         "copy_warned": False,
+        "premium_skip_warned": False,
         "interval_unit": "s",
     }
     camps = load_campaigns()
